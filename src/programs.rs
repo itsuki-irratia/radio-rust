@@ -1,7 +1,4 @@
 use anyhow::{Context, Result, bail};
-use chrono::{
-    Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Weekday,
-};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::fs;
@@ -9,6 +6,9 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use time::{Date, Month, OffsetDateTime, Time, Weekday};
+
+use crate::time_utils::{format_rfc3339, local_now, resolve_local_datetime_compatible};
 
 const MAX_EXPORT_MONTHS: usize = 120;
 
@@ -82,7 +82,7 @@ struct Occurrence {
     id: String,
     slug: String,
     name: String,
-    date: NaiveDate,
+    date: Date,
     start_minute: u16,
     end_minute: u16,
     kind: &'static str,
@@ -322,7 +322,7 @@ pub fn run_exception_list(
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
         .filter(|exception| {
-            let date = NaiveDate::parse_from_str(&exception.date, "%Y-%m-%d").unwrap_or_default();
+            let date = parse_stored_date(&exception.date).unwrap_or(Date::MIN);
             range.is_none_or(|(from, to)| from <= date && date <= to)
         })
         .collect::<Vec<_>>();
@@ -435,7 +435,7 @@ pub fn run_special_list(
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
         .filter(|special| {
-            let date = NaiveDate::parse_from_str(&special.date, "%Y-%m-%d").unwrap_or_default();
+            let date = parse_stored_date(&special.date).unwrap_or(Date::MIN);
             range.is_none_or(|(from, to)| from <= date && date <= to)
         })
         .collect::<Vec<_>>();
@@ -491,9 +491,9 @@ pub fn run_program_export(
     loop {
         let month_start = first_of_month(month.0, month.1)?;
         let next_month = next_month(month.0, month.1)?;
-        let month_end = next_month.pred_opt().context("Invalid month end")?;
+        let month_end = next_month.previous_day().context("Invalid month end")?;
         let events = expand_month(&conn, &programs, month_start, month_end)?;
-        let generated_at = Local::now().to_rfc3339();
+        let generated_at = format_rfc3339(local_now());
         let month_name = format!("{:04}-{:02}", month.0, month.1);
         let payload = MonthExport {
             month: month_name.clone(),
@@ -635,8 +635,8 @@ fn load_program(conn: &Connection, slug: &str) -> Result<Option<Program>> {
 fn expand_month(
     conn: &Connection,
     programs: &[Program],
-    first: NaiveDate,
-    last: NaiveDate,
+    first: Date,
+    last: Date,
 ) -> Result<Vec<ExportEvent>> {
     let mut exceptions = std::collections::HashMap::new();
     let mut stmt = conn.prepare(
@@ -715,7 +715,7 @@ fn expand_month(
         if date == last {
             break;
         }
-        date = date.succ_opt().context("Date is out of range")?;
+        date = date.next_day().context("Date is out of range")?;
     }
 
     let mut special_stmt = conn.prepare(
@@ -732,15 +732,13 @@ fn expand_month(
                 ),
                 slug: row.get(0)?,
                 name: row.get(1)?,
-                date: NaiveDate::parse_from_str(&row.get::<_, String>(2)?, "%Y-%m-%d").map_err(
-                    |error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            2,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    },
-                )?,
+                date: parse_stored_date(&row.get::<_, String>(2)?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?,
                 start_minute: row.get::<_, i64>(3)? as u16,
                 end_minute: row.get::<_, i64>(4)? as u16,
                 kind: "special",
@@ -767,8 +765,8 @@ fn expand_month(
                 id: occurrence.id,
                 slug: occurrence.slug,
                 name: occurrence.name,
-                starts_at: starts_at.to_rfc3339(),
-                ends_at: ends_at.to_rfc3339(),
+                starts_at: format_rfc3339(starts_at),
+                ends_at: format_rfc3339(ends_at),
                 origin: "external_live",
                 kind: occurrence.kind,
                 cancelled: occurrence.cancelled,
@@ -780,29 +778,24 @@ fn expand_month(
         .collect()
 }
 
-fn local_datetime(date: NaiveDate, minute: u16) -> Result<chrono::DateTime<Local>> {
+fn local_datetime(date: Date, minute: u16) -> Result<OffsetDateTime> {
     let time = if minute == 1440 {
-        NaiveTime::MIN
+        Time::MIDNIGHT
     } else {
-        NaiveTime::from_hms_opt(u32::from(minute / 60), u32::from(minute % 60), 0)
-            .context("Invalid program time")?
+        Time::from_hms(
+            u8::try_from(minute / 60).context("Invalid program time")?,
+            u8::try_from(minute % 60).context("Invalid program time")?,
+            0,
+        )
+        .context("Invalid program time")?
     };
     let date = if minute == 1440 {
-        date.succ_opt()
+        date.next_day()
             .context("Program end date is out of range")?
     } else {
         date
     };
-    let naive = NaiveDateTime::new(date, time);
-    match Local.from_local_datetime(&naive) {
-        LocalResult::Single(value) => Ok(value),
-        LocalResult::Ambiguous(first, _) => Ok(first),
-        LocalResult::None => bail!(
-            "Local time {} on {} does not exist because of a timezone transition",
-            time,
-            date
-        ),
-    }
+    resolve_local_datetime_compatible(date.with_time(time))
 }
 
 fn parse_days(raw: &str) -> Result<i64> {
@@ -843,7 +836,7 @@ fn parse_weekday(raw: &str) -> Result<u8> {
 }
 
 fn weekday_bit(day: Weekday) -> u8 {
-    1 << day.num_days_from_monday()
+    1u8 << day.number_days_from_monday()
 }
 
 fn day_names(mask: u8) -> Vec<String> {
@@ -877,9 +870,9 @@ fn parse_time(raw: &str) -> Result<u16> {
     if raw == "24:00" {
         return Ok(1440);
     }
-    let time = NaiveTime::parse_from_str(raw, "%H:%M")
+    let time = Time::parse(raw, time::macros::format_description!("[hour]:[minute]"))
         .with_context(|| format!("Invalid time {raw}. Use HH:MM, from 00:00 to 23:59"))?;
-    Ok((time.hour() * 60 + time.minute()) as u16)
+    Ok(u16::from(time.hour()) * 60 + u16::from(time.minute()))
 }
 
 fn format_minute(value: u16) -> String {
@@ -934,15 +927,22 @@ fn merge_optional_update(value: Option<&str>, current: Option<&str>) -> Option<S
     }
 }
 
-fn parse_date(raw: &str) -> Result<NaiveDate> {
-    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        .with_context(|| format!("Invalid date {raw}. Use YYYY-MM-DD"))
+fn parse_stored_date(raw: &str) -> std::result::Result<Date, time::error::Parse> {
+    Date::parse(
+        raw,
+        time::macros::format_description!("[year]-[month]-[day]"),
+    )
 }
 
-fn parse_date_range(
-    from: Option<&str>,
-    to: Option<&str>,
-) -> Result<Option<(NaiveDate, NaiveDate)>> {
+fn parse_date(raw: &str) -> Result<Date> {
+    Date::parse(
+        raw,
+        time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .with_context(|| format!("Invalid date {raw}. Use YYYY-MM-DD"))
+}
+
+fn parse_date_range(from: Option<&str>, to: Option<&str>) -> Result<Option<(Date, Date)>> {
     match (from, to) {
         (None, None) => Ok(None),
         (Some(from), Some(to)) => {
@@ -958,16 +958,23 @@ fn parse_date_range(
 }
 
 fn parse_month(raw: &str) -> Result<(i32, u32)> {
-    let date = NaiveDate::parse_from_str(&format!("{raw}-01"), "%Y-%m-%d")
-        .with_context(|| format!("Invalid month {raw}. Use YYYY-MM"))?;
-    Ok((date.year(), date.month()))
+    let date = Date::parse(
+        &format!("{raw}-01"),
+        time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .with_context(|| format!("Invalid month {raw}. Use YYYY-MM"))?;
+    Ok((date.year(), u32::from(u8::from(date.month()))))
 }
 
-fn first_of_month(year: i32, month: u32) -> Result<NaiveDate> {
-    NaiveDate::from_ymd_opt(year, month, 1).context("Invalid calendar month")
+fn first_of_month(year: i32, month: u32) -> Result<Date> {
+    let month = u8::try_from(month)
+        .ok()
+        .and_then(|month| Month::try_from(month).ok())
+        .context("Invalid calendar month")?;
+    Date::from_calendar_date(year, month, 1).context("Invalid calendar month")
 }
 
-fn next_month(year: i32, month: u32) -> Result<NaiveDate> {
+fn next_month(year: i32, month: u32) -> Result<Date> {
     if month == 12 {
         first_of_month(
             year.checked_add(1)
@@ -1043,8 +1050,8 @@ fn write_export_atomically(path: &Path, contents: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
     use std::path::PathBuf;
+    use time::Month;
 
     #[test]
     fn parses_weekday_ranges_and_combinations() {
@@ -1130,8 +1137,8 @@ mod tests {
         let events = expand_month(
             &conn,
             &programs,
-            NaiveDate::from_ymd_opt(2026, 10, 1).unwrap(),
-            NaiveDate::from_ymd_opt(2026, 10, 31).unwrap(),
+            Date::from_calendar_date(2026, Month::October, 1).unwrap(),
+            Date::from_calendar_date(2026, Month::October, 31).unwrap(),
         )
         .unwrap();
 

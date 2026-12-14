@@ -1,11 +1,14 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, params};
 use std::collections::BTreeSet;
 use std::path::Path;
+use time::{OffsetDateTime, SignedDuration, Time};
 
 use crate::schedule::{open_schedule_db, validate_and_canonicalize_media_source};
+use crate::time_utils::{
+    format_rfc3339, local_now, resolve_local_datetime, timestamp_millis, to_local,
+};
 use crate::types::{CronDb, CronEntry, PlaybackOptions};
 
 const CRON_LOOKBACK_SECS: i64 = 60;
@@ -89,7 +92,7 @@ pub fn run_cron_remove(db_path: &Path, id: u64) -> Result<()> {
         .execute(
             "DELETE FROM cron_runs WHERE cron_id = ?1
          AND at_unix_ms > ?2",
-            params![id, Local::now().timestamp_millis()],
+            params![id, timestamp_millis(local_now())],
         )
         .context("Failed to remove future cron run markers")?;
     transaction
@@ -158,9 +161,9 @@ fn init_cron_schema(conn: &Connection) -> Result<()> {
 fn sync_cron_schedule_with_connection(conn: &mut Connection) -> Result<()> {
     init_cron_schema(conn)?;
     let entries = load_enabled_cron_entries(conn)?;
-    let now = Local::now();
-    let start = now - chrono::Duration::seconds(CRON_LOOKBACK_SECS);
-    let end = now + chrono::Duration::seconds(CRON_LOOKAHEAD_SECS);
+    let now = local_now();
+    let start = to_local(now - SignedDuration::seconds(CRON_LOOKBACK_SECS));
+    let end = to_local(now + SignedDuration::seconds(CRON_LOOKAHEAD_SECS));
 
     for entry in entries {
         let schedule = CronSchedule::parse(&entry.expression)?;
@@ -178,7 +181,7 @@ fn sync_cron_schedule_with_connection(conn: &mut Connection) -> Result<()> {
             materialize_cron_occurrence(conn, &entry, occurrence)?;
         }
     }
-    let cutoff = (now - chrono::Duration::seconds(CRON_RUN_RETENTION_SECS)).timestamp_millis();
+    let cutoff = timestamp_millis(now - SignedDuration::seconds(CRON_RUN_RETENTION_SECS));
     conn.execute(
         "DELETE FROM cron_runs WHERE at_unix_ms < ?1",
         params![cutoff],
@@ -205,10 +208,10 @@ fn load_enabled_cron_entries(conn: &Connection) -> Result<Vec<CronEntry>> {
 fn materialize_cron_occurrence(
     conn: &mut Connection,
     entry: &CronEntry,
-    at: DateTime<Local>,
+    at: OffsetDateTime,
 ) -> Result<()> {
     let cron_id = i64::try_from(entry.id).context("Cron id is too large for SQLite")?;
-    let at_unix_ms = at.timestamp_millis();
+    let at_unix_ms = timestamp_millis(at);
     let transaction = conn
         .transaction()
         .context("Failed to start cron materialization transaction")?;
@@ -233,7 +236,7 @@ fn materialize_cron_occurrence(
         params![
             &entry.file,
             at_unix_ms,
-            at.to_rfc3339(),
+            format_rfc3339(at),
             fade_in_secs,
             fade_out_secs,
             entry.volume,
@@ -242,7 +245,7 @@ fn materialize_cron_occurrence(
             at_unix_ms,
         ],
     )
-    .with_context(|| format!("Failed to materialize cron #{} at {}", entry.id, at.to_rfc3339()))?;
+    .with_context(|| format!("Failed to materialize cron #{} at {}", entry.id, format_rfc3339(at)))?;
     transaction
         .commit()
         .context("Failed to commit cron materialization")?;
@@ -338,32 +341,24 @@ impl CronSchedule {
         })
     }
 
-    fn last_between(
-        &self,
-        start: DateTime<Local>,
-        end: DateTime<Local>,
-    ) -> Option<DateTime<Local>> {
+    fn last_between(&self, start: OffsetDateTime, end: OffsetDateTime) -> Option<OffsetDateTime> {
         self.occurrences_between(start, end).last()
     }
 
-    fn next_between(
-        &self,
-        start: DateTime<Local>,
-        end: DateTime<Local>,
-    ) -> Option<DateTime<Local>> {
+    fn next_between(&self, start: OffsetDateTime, end: OffsetDateTime) -> Option<OffsetDateTime> {
         self.occurrences_between(start, end).next()
     }
 
     fn occurrences_between(
         &self,
-        start: DateTime<Local>,
-        end: DateTime<Local>,
-    ) -> impl Iterator<Item = DateTime<Local>> + '_ {
+        start: OffsetDateTime,
+        end: OffsetDateTime,
+    ) -> impl Iterator<Item = OffsetDateTime> + '_ {
         let mut current = round_down_to_minute(start);
         std::iter::from_fn(move || {
             while current <= end {
                 let candidate = current;
-                current += chrono::Duration::minutes(1);
+                current = to_local(current + SignedDuration::minutes(1));
                 if candidate >= start && self.matches(candidate) {
                     return Some(candidate);
                 }
@@ -372,16 +367,16 @@ impl CronSchedule {
         })
     }
 
-    fn matches(&self, at: DateTime<Local>) -> bool {
-        self.minutes.matches(at.minute())
-            && self.hours.matches(at.hour())
-            && self.months.matches(at.month())
+    fn matches(&self, at: OffsetDateTime) -> bool {
+        self.minutes.matches(u32::from(at.minute()))
+            && self.hours.matches(u32::from(at.hour()))
+            && self.months.matches(u32::from(u8::from(at.month())))
             && self.matches_day(at)
     }
 
-    fn matches_day(&self, at: DateTime<Local>) -> bool {
-        let day_of_month_matches = self.days_of_month.matches(at.day());
-        let weekday = at.weekday().num_days_from_sunday();
+    fn matches_day(&self, at: OffsetDateTime) -> bool {
+        let day_of_month_matches = self.days_of_month.matches(u32::from(at.day()));
+        let weekday = u32::from(at.weekday().number_days_from_sunday());
         let day_of_week_matches =
             self.days_of_week.matches(weekday) || (weekday == 0 && self.days_of_week.matches(7));
 
@@ -510,11 +505,11 @@ fn weekday_name_value(raw: &str) -> Option<u32> {
     }
 }
 
-fn round_down_to_minute(at: DateTime<Local>) -> DateTime<Local> {
-    Local
-        .with_ymd_and_hms(at.year(), at.month(), at.day(), at.hour(), at.minute(), 0)
-        .single()
-        .unwrap_or(at)
+fn round_down_to_minute(at: OffsetDateTime) -> OffsetDateTime {
+    let Ok(time) = Time::from_hms(at.hour(), at.minute(), 0) else {
+        return at;
+    };
+    resolve_local_datetime(at.date().with_time(time), "").unwrap_or(at)
 }
 
 #[cfg(test)]
@@ -526,7 +521,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "radio-fm-cron-test-{}-{}.sqlite",
             std::process::id(),
-            Local::now().timestamp_nanos_opt().unwrap_or_default()
+            local_now().unix_timestamp_nanos()
         ));
         let mut conn = open_cron_db(&path).expect("open cron database");
         conn.execute_batch("DROP TABLE schedule_entries")
@@ -542,7 +537,7 @@ mod tests {
             enabled: true,
         };
 
-        assert!(materialize_cron_occurrence(&mut conn, &entry, Local::now()).is_err());
+        assert!(materialize_cron_occurrence(&mut conn, &entry, local_now()).is_err());
         let markers: i64 = conn
             .query_row("SELECT COUNT(*) FROM cron_runs", [], |row| row.get(0))
             .expect("read cron run markers");

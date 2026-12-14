@@ -1,6 +1,6 @@
-use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
+use time::OffsetDateTime;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] =
     &["mp3", "aac", "flac", "ogg", "opus", "wav", "m4a", "xspf"];
@@ -35,7 +35,8 @@ pub struct ScanResult {
 pub struct ScheduleEntry {
     pub id: u64,
     pub file: String,
-    pub at: DateTime<Local>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
     pub fade_in_secs: u64,
     pub fade_out_secs: u64,
     #[serde(default = "default_volume")]

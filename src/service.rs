@@ -8,6 +8,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
+use time::SignedDuration;
 
 use crate::cron::sync_cron_schedule;
 use crate::icecast::{poll_icecast_stream, start_icecast_device_stream, stop_icecast_stream};
@@ -20,6 +21,7 @@ use crate::schedule::{
     load_schedule, remove_schedule_entry, sort_schedule_entries, validate_volume,
 };
 use crate::time_signal::{due_time_signal_tick, load_time_signal_config};
+use crate::time_utils::{local_now, since_duration};
 use crate::types::{
     DEFAULT_FADE_IN_SECS, DEFAULT_FADE_OUT_SECS, FADE_TICK_MS, LiveOverrides, LiveVolumeFade,
     LiveVolumeFadeDirection, LiveVolumeFadeRequest, SERVICE_TICK_MS, ScheduleEntry,
@@ -93,7 +95,7 @@ pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Re
             }
         }
 
-        let now = chrono::Local::now();
+        let now = local_now();
         let next_due = db.entries.first().cloned().filter(|entry| entry.at <= now);
         if state.audio_enabled {
             maybe_start_time_signal_overlay(
@@ -898,19 +900,16 @@ fn pending_replacement(
     current_id: u64,
     current_fade_out_secs: u64,
 ) -> Result<Option<PendingReplacement>> {
-    let now = chrono::Local::now();
+    let now = local_now();
     sync_cron_schedule(db_path)?;
     let db = load_schedule(db_path)?;
-    let fade_window = chrono::Duration::seconds(current_fade_out_secs as i64);
+    let fade_window = SignedDuration::seconds(current_fade_out_secs as i64);
     Ok(db
         .entries
         .iter()
         .find(|entry| entry.id != current_id && entry.at <= now + fade_window)
         .map(|entry| {
-            let remaining_secs = (entry.at - now)
-                .to_std()
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0);
+            let remaining_secs = since_duration(now, entry.at).as_secs();
             PendingReplacement {
                 label: format!("Scheduled item #{}", entry.id),
                 fade_out_duration: remaining_secs.min(current_fade_out_secs),
@@ -929,7 +928,7 @@ fn maybe_start_time_signal_overlay(
     last_tick: &mut Option<i64>,
     overlays: &mut Vec<TimeSignalOverlay>,
 ) {
-    let now = chrono::Local::now();
+    let now = local_now();
     let config = match load_time_signal_config(config_path) {
         Ok(config) => config,
         Err(error) => {
@@ -1040,9 +1039,7 @@ fn stop_time_signal_overlays(overlays: &mut Vec<TimeSignalOverlay>) {
 }
 
 fn scheduled_start_offset(entry: &ScheduleEntry) -> Duration {
-    (chrono::Local::now() - entry.at)
-        .to_std()
-        .unwrap_or(Duration::ZERO)
+    since_duration(entry.at, local_now())
 }
 
 fn fade_out_pipeline(playbin: &gst::Element, fade_out_secs: u64, start_volume: f64) {

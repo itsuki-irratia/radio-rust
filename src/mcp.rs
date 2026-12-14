@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{load_app_config, update_app_config};
+use crate::time_utils::utc_now_rfc3339;
 use crate::types::{McpToken, McpTokenScope};
 
 const MCP_PATH: &str = "/mcp";
@@ -153,7 +154,7 @@ pub fn run_mcp_token_create(config_path: &Path, name: &str, scope: &str) -> Resu
         id: id.clone(),
         name: name.to_string(),
         token_hash,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: utc_now_rfc3339(),
         scope,
     };
     update_app_config(config_path, |config| {
@@ -979,7 +980,7 @@ mod tests {
     fn http_mcp_requires_a_valid_bearer_token() {
         let directory = std::env::temp_dir().join(format!(
             "radio-fm-mcp-auth-test-{}",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
         ));
         std::fs::create_dir_all(&directory).expect("create test directory");
         let config_path = directory.join("radio-rust.json");
@@ -989,7 +990,7 @@ mod tests {
             id: "test-token".to_string(),
             name: "test".to_string(),
             token_hash: hash_token("valid-token"),
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: utc_now_rfc3339(),
             scope: McpTokenScope::Read,
         });
         save_app_config(&config_path, &config).expect("save test config");

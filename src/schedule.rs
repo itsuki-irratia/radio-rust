@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use gstreamer as gst;
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, params};
@@ -7,10 +6,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+use time::Date;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use crate::config::read_utf8_file_limited;
 use crate::playback::{
     canonical_playback_source, expand_playback_sources, is_xspf_source, play_file_with_fades_from,
+};
+use crate::time_utils::{
+    format_rfc3339, local_now, parse_local_datetime, since_duration, timestamp_millis, to_local,
 };
 use crate::types::{
     DEFAULT_CONFIG_FILE_NAME, PlaybackOptions, SUPPORTED_EXTENSIONS, ScanResult, ScheduleDb,
@@ -66,7 +71,7 @@ pub fn run_schedule_add(
 ) -> Result<()> {
     let canonical_source = validate_and_canonicalize_media_source(file)?;
 
-    let at_dt = parse_scheduled_datetime(at)?;
+    let at_dt = parse_local_datetime(at)?;
     let conn = open_schedule_db(db_path)?;
     let entry = ScheduleEntry {
         id: 0,
@@ -82,7 +87,7 @@ pub fn run_schedule_add(
     println!(
         "Added #{} at {} | fade-in {}s | fade-out {}s | volume {:.2} | mute {} | {}",
         next_id,
-        at_dt.to_rfc3339(),
+        format_rfc3339(at_dt),
         playback.fade_in_secs,
         playback.fade_out_secs,
         playback.volume,
@@ -104,8 +109,7 @@ pub fn run_schedule_list(
     let mut db = load_schedule(db_path)?;
     sort_schedule_entries(&mut db.entries);
     if let Some(filter) = date_filter {
-        db.entries
-            .retain(|entry| filter.matches(entry.at.date_naive()));
+        db.entries.retain(|entry| filter.matches(entry.at.date()));
     }
 
     if json {
@@ -133,7 +137,7 @@ pub fn run_schedule_list(
         println!(
             "#{} | {} | fade-in {}s | fade-out {}s | volume {:.2} | mute {} | {}",
             entry.id,
-            entry.at.to_rfc3339(),
+            format_rfc3339(entry.at),
             entry.fade_in_secs,
             entry.fade_out_secs,
             entry.volume,
@@ -157,23 +161,21 @@ pub fn run_schedule_run(db_path: &Path) -> Result<()> {
             return Ok(());
         };
 
-        let now = Local::now();
+        let now = local_now();
         if next.at > now {
-            let wait = (next.at - now)
-                .to_std()
-                .context("Failed converting schedule delay to std::time::Duration")?;
-            println!("Waiting for #{} at {}...", next.id, next.at.to_rfc3339());
+            let wait = (next.at - now).unsigned_abs();
+            println!("Waiting for #{} at {}...", next.id, format_rfc3339(next.at));
             thread::sleep(wait.min(Duration::from_secs(1)));
             continue;
         } else {
             println!(
                 "Item #{} is in the past ({}), starting now...",
                 next.id,
-                next.at.to_rfc3339()
+                format_rfc3339(next.at)
             );
         }
 
-        let start_offset = (Local::now() - next.at).to_std().unwrap_or_default();
+        let start_offset = since_duration(next.at, local_now());
         let file = PathBuf::from(&next.file);
         play_file_with_fades_from(
             &file,
@@ -345,8 +347,8 @@ fn insert_schedule_entry(conn: &Connection, entry: &ScheduleEntry) -> Result<()>
         params![
             id,
             &entry.file,
-            entry.at.timestamp_millis(),
-            entry.at.to_rfc3339(),
+            timestamp_millis(entry.at),
+            format_rfc3339(entry.at),
             fade_in_secs,
             fade_out_secs,
             entry.volume,
@@ -368,8 +370,8 @@ fn insert_new_schedule_entry(conn: &Connection, entry: &ScheduleEntry) -> Result
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             &entry.file,
-            entry.at.timestamp_millis(),
-            entry.at.to_rfc3339(),
+            timestamp_millis(entry.at),
+            format_rfc3339(entry.at),
             fade_in_secs,
             fade_out_secs,
             entry.volume,
@@ -385,9 +387,9 @@ fn insert_new_schedule_entry(conn: &Connection, entry: &ScheduleEntry) -> Result
 fn schedule_entry_from_row(row: &Row<'_>) -> rusqlite::Result<ScheduleEntry> {
     let id: i64 = row.get(0)?;
     let at_text: String = row.get(2)?;
-    let at = DateTime::parse_from_rfc3339(&at_text)
-        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(error)))?
-        .with_timezone(&Local);
+    let at = OffsetDateTime::parse(&at_text, &Rfc3339)
+        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(error)))
+        .map(to_local)?;
     let fade_in_secs: i64 = row.get(3)?;
     let fade_out_secs: i64 = row.get(4)?;
     let mute: i64 = row.get(6)?;
@@ -487,52 +489,26 @@ fn is_remote_media_source(source: &str) -> bool {
     source.starts_with("http://") || source.starts_with("https://")
 }
 
-fn parse_scheduled_datetime(input: &str) -> Result<DateTime<Local>> {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(input) {
-        return Ok(dt.with_timezone(&Local));
-    }
-
-    for format in ["%H:%M:%S", "%H:%M"] {
-        if let Ok(time) = NaiveTime::parse_from_str(input, format) {
-            let naive = Local::now().date_naive().and_time(time);
-            return resolve_local_datetime(naive, input);
-        }
-    }
-
-    for format in [
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-    ] {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(input, format) {
-            return resolve_local_datetime(naive, input);
-        }
-    }
-
-    bail!(
-        "Invalid datetime format: {input}. Use RFC3339 like 2026-05-10T21:30:00+02:00 or local form YYYY-MM-DD HH:MM[:SS]"
-    )
-}
-
-fn parse_schedule_day(input: &str) -> Result<NaiveDate> {
+fn parse_schedule_day(input: &str) -> Result<Date> {
     if input.eq_ignore_ascii_case("today") {
-        return Ok(Local::now().date_naive());
+        return Ok(local_now().date());
     }
 
-    NaiveDate::parse_from_str(input, "%Y-%m-%d").with_context(|| {
-        format!("Invalid day {input}. Use `today` or a local date like 2026-05-10")
-    })
+    Date::parse(
+        input,
+        time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .with_context(|| format!("Invalid day {input}. Use `today` or a local date like 2026-05-10"))
 }
 
 #[derive(Clone, Copy)]
 struct ScheduleDateFilter {
-    from: NaiveDate,
-    to: NaiveDate,
+    from: Date,
+    to: Date,
 }
 
 impl ScheduleDateFilter {
-    fn matches(self, day: NaiveDate) -> bool {
+    fn matches(self, day: Date) -> bool {
         self.from <= day && day <= self.to
     }
 
@@ -571,17 +547,5 @@ fn parse_schedule_date_filter(
         }
         (Some(_), None) => bail!("Missing --to for schedule date range"),
         (None, Some(_)) => bail!("Missing --from for schedule date range"),
-    }
-}
-
-fn resolve_local_datetime(naive: NaiveDateTime, input: &str) -> Result<DateTime<Local>> {
-    match Local.from_local_datetime(&naive) {
-        LocalResult::Single(dt) => Ok(dt),
-        LocalResult::Ambiguous(a, b) => bail!(
-            "Ambiguous local datetime (DST overlap): {} or {}",
-            a.to_rfc3339(),
-            b.to_rfc3339()
-        ),
-        LocalResult::None => bail!("Invalid local datetime for your timezone: {input}"),
     }
 }

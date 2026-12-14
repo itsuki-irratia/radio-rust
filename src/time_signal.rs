@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Local, Timelike};
 use std::path::Path;
+use time::OffsetDateTime;
 
 use crate::config::{load_app_config, update_app_config};
 use crate::playback::{canonical_playback_source, expand_playback_sources};
@@ -95,7 +95,7 @@ pub fn load_time_signal_config(config_path: &Path) -> Result<TimeSignalConfig> {
 
 pub fn due_time_signal_tick(
     config: &TimeSignalConfig,
-    now: DateTime<Local>,
+    now: OffsetDateTime,
     last_tick: Option<i64>,
 ) -> Option<i64> {
     if !config.enabled || config.source.is_none() || now.minute() > 1 {
@@ -108,13 +108,13 @@ pub fn due_time_signal_tick(
     ((at_hour_boundary || delayed_boundary) && Some(tick) != last_tick).then_some(tick)
 }
 
-fn hour_key(now: DateTime<Local>) -> i64 {
-    now.timestamp().div_euclid(SECS_PER_HOUR)
+fn hour_key(now: OffsetDateTime) -> i64 {
+    now.unix_timestamp().div_euclid(SECS_PER_HOUR)
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Local, TimeZone};
+    use time::macros::datetime;
 
     use super::{due_time_signal_tick, hour_key};
     use crate::types::TimeSignalConfig;
@@ -129,9 +129,9 @@ mod tests {
 
     #[test]
     fn due_only_on_the_hour() {
-        let due = Local.with_ymd_and_hms(2026, 5, 11, 18, 0, 0).unwrap();
-        let later_same_minute = Local.with_ymd_and_hms(2026, 5, 11, 18, 0, 1).unwrap();
-        let next_minute = Local.with_ymd_and_hms(2026, 5, 11, 18, 1, 0).unwrap();
+        let due = datetime!(2026-05-11 18:00:00 UTC);
+        let later_same_minute = datetime!(2026-05-11 18:00:01 UTC);
+        let next_minute = datetime!(2026-05-11 18:01:00 UTC);
 
         assert!(due_time_signal_tick(&enabled_config(), due, None).is_some());
         assert_eq!(
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn due_tick_does_not_repeat_same_hour() {
-        let due = Local.with_ymd_and_hms(2026, 5, 11, 18, 0, 0).unwrap();
+        let due = datetime!(2026-05-11 18:00:00 UTC);
         let last_tick = due_time_signal_tick(&enabled_config(), due, None);
 
         assert_eq!(
@@ -157,8 +157,8 @@ mod tests {
 
     #[test]
     fn delayed_service_tick_catches_up_during_first_minute() {
-        let previous = Local.with_ymd_and_hms(2026, 5, 11, 17, 0, 0).unwrap();
-        let delayed = Local.with_ymd_and_hms(2026, 5, 11, 18, 1, 0).unwrap();
+        let previous = datetime!(2026-05-11 17:00:00 UTC);
+        let delayed = datetime!(2026-05-11 18:01:00 UTC);
         let last_tick = due_time_signal_tick(&enabled_config(), previous, None);
 
         assert_eq!(

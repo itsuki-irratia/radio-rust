@@ -9,6 +9,7 @@ mod schedule;
 mod service;
 mod streams;
 mod time_signal;
+mod time_utils;
 mod types;
 
 use anyhow::{Result, bail};
