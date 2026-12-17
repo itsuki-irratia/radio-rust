@@ -3,6 +3,7 @@ mod config;
 mod cron;
 mod icecast;
 mod mcp;
+mod planner;
 mod playback;
 mod programs;
 mod schedule;
@@ -17,8 +18,8 @@ use clap::Parser;
 
 use crate::cli::{
     Cli, Commands, CronCommands, IcecastCommands, McpCommands, McpTokenCommands,
-    ProgramExceptionCommands, ProgramsCommands, ScheduleCommands, ServiceCommands,
-    SpecialProgramCommands, StreamsCommands, TimeSignalCommands,
+    PlannerCommands, ProgramExceptionCommands, ProgramsCommands, ScheduleCommands,
+    ServiceCommands, SpecialProgramCommands, StreamsCommands, TimeSignalCommands,
 };
 use crate::config::{
     load_app_config, resolve_config_path, resolve_db_path, resolve_programs_db_path,
@@ -38,6 +39,10 @@ use crate::programs::{
     ProgramMetadata, run_exception_list, run_exception_remove, run_exception_set, run_program_add,
     run_program_export, run_program_list, run_program_remove, run_program_update, run_special_add,
     run_special_list, run_special_remove,
+};
+use crate::planner::{
+    run_planner_configure, run_planner_generate, run_planner_scan, run_planner_set_enabled,
+    run_planner_status, run_planner_sync,
 };
 use crate::schedule::{
     run_scan, run_schedule_add, run_schedule_list, run_schedule_run, validate_volume,
@@ -60,6 +65,7 @@ fn main() -> Result<()> {
         Commands::Streams { command } => run_streams_command(command),
         Commands::TimeSignal { command } => run_time_signal_command(command),
         Commands::Cron { command } => run_cron_command(command),
+        Commands::Planner { command } => run_planner_command(command),
         Commands::Icecast { command } => run_icecast_command(command),
         Commands::Mcp { command } => run_mcp_command(command),
         Commands::Service { command } => run_service_command(command),
@@ -341,6 +347,50 @@ fn run_cron_command(command: CronCommands) -> Result<()> {
         }
         CronCommands::List { db, json } => run_cron_list(&resolve_db_path(db)?, json),
         CronCommands::Remove { id, db } => run_cron_remove(&resolve_db_path(db)?, id),
+    }
+}
+
+fn run_planner_command(command: PlannerCommands) -> Result<()> {
+    match command {
+        PlannerCommands::Configure {
+            music_dir,
+            lists_dir,
+            horizon_days,
+            repeat_days,
+            config,
+        } => run_planner_configure(
+            &resolve_config_path(config)?,
+            music_dir,
+            lists_dir,
+            horizon_days,
+            repeat_days,
+        ),
+        PlannerCommands::Enable { config } => {
+            run_planner_set_enabled(&resolve_config_path(config)?, true)
+        }
+        PlannerCommands::Disable { config } => {
+            run_planner_set_enabled(&resolve_config_path(config)?, false)
+        }
+        PlannerCommands::Status { config, db, json } => {
+            run_planner_status(&resolve_config_path(config)?, db, json)
+        }
+        PlannerCommands::Scan { config, db, force } => {
+            run_planner_scan(&resolve_config_path(config)?, db, force)
+        }
+        PlannerCommands::Generate {
+            date,
+            config,
+            db,
+            dry_run,
+        } => run_planner_generate(
+            &resolve_config_path(config)?,
+            db,
+            date.as_deref(),
+            dry_run,
+        ),
+        PlannerCommands::Sync { config, db } => {
+            run_planner_sync(&resolve_config_path(config)?, db)
+        }
     }
 }
 

@@ -38,6 +38,10 @@ pub enum Commands {
         #[command(subcommand)]
         command: CronCommands,
     },
+    Planner {
+        #[command(subcommand)]
+        command: PlannerCommands,
+    },
     Icecast {
         #[command(subcommand)]
         command: IcecastCommands,
@@ -132,6 +136,62 @@ pub enum CronCommands {
     },
     Remove {
         id: u64,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PlannerCommands {
+    Configure {
+        #[arg(long)]
+        music_dir: Option<PathBuf>,
+        #[arg(long)]
+        lists_dir: Option<PathBuf>,
+        #[arg(long)]
+        horizon_days: Option<u64>,
+        #[arg(long)]
+        repeat_days: Option<u64>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Enable {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Disable {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Status {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Scan {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    Generate {
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    Sync {
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
     },

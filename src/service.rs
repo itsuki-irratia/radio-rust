@@ -12,6 +12,7 @@ use time::SignedDuration;
 
 use crate::cron::sync_cron_schedule;
 use crate::icecast::{poll_icecast_stream, start_icecast_device_stream, stop_icecast_stream};
+use crate::planner::sync_planner_schedule;
 use crate::playback::{
     PlaybackStart, apply_live_audio_state, build_playbin_from_source, expand_playback_sources,
     is_remote_media_source, resolve_effective_audio, start_playbin_at_offset,
@@ -32,6 +33,7 @@ const MAX_SERVICE_COMMAND_BYTES: usize = 1024;
 const SERVICE_SOCKET_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_SERVICE_COMMANDS_PER_TICK: usize = 8;
 const ICECAST_RETRY_DELAY: Duration = Duration::from_secs(5);
+const PLANNER_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Result<()> {
     gst::init().context("Failed to initialize GStreamer")?;
@@ -40,6 +42,7 @@ pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Re
     let mut state = ServiceState::new();
     let mut last_time_signal_tick: Option<i64> = None;
     let mut time_signal_overlays = Vec::new();
+    let mut last_planner_sync: Option<Instant> = None;
     let mut icecast_stream = match start_icecast_device_stream(config_path) {
         Ok(stream) => stream,
         Err(error) => {
@@ -69,6 +72,20 @@ pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Re
                 }
             }
             icecast_retry_at = Instant::now() + ICECAST_RETRY_DELAY;
+        }
+        if last_planner_sync.is_none_or(|at| at.elapsed() >= PLANNER_SYNC_INTERVAL) {
+            match sync_planner_schedule(db_path, config_path) {
+                Ok(report) if report.did_work() => {
+                    println!(
+                        "Planner generated {} date(s) and {} schedule entries",
+                        report.generated_dates.len(),
+                        report.inserted_entries
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("Planner sync failed: {error:#}"),
+            }
+            last_planner_sync = Some(Instant::now());
         }
         sync_cron_schedule(db_path)?;
         let mut db = load_schedule(db_path)?;
@@ -738,7 +755,7 @@ fn play_source_with_service_control(
             ServiceDirective::ReplaceCurrent => {
                 fade_out_pipeline(
                     &playbin,
-                    entry.fade_out_secs,
+                    Duration::from_secs(entry.fade_out_secs),
                     current_playbin_volume(&playbin),
                 );
                 println!("Schedule replacement requested for {}", label);
@@ -892,7 +909,7 @@ fn current_playbin_volume(playbin: &gst::Element) -> f64 {
 
 struct PendingReplacement {
     label: String,
-    fade_out_duration: u64,
+    fade_out_duration: Duration,
 }
 
 fn pending_replacement(
@@ -904,15 +921,16 @@ fn pending_replacement(
     sync_cron_schedule(db_path)?;
     let db = load_schedule(db_path)?;
     let fade_window = SignedDuration::seconds(current_fade_out_secs as i64);
+    let max_fade = Duration::from_secs(current_fade_out_secs);
     Ok(db
         .entries
         .iter()
         .find(|entry| entry.id != current_id && entry.at <= now + fade_window)
         .map(|entry| {
-            let remaining_secs = since_duration(now, entry.at).as_secs();
+            let remaining = since_duration(now, entry.at).min(max_fade);
             PendingReplacement {
                 label: format!("Scheduled item #{}", entry.id),
-                fade_out_duration: remaining_secs.min(current_fade_out_secs),
+                fade_out_duration: remaining,
             }
         }))
 }
@@ -1042,20 +1060,21 @@ fn scheduled_start_offset(entry: &ScheduleEntry) -> Duration {
     since_duration(entry.at, local_now())
 }
 
-fn fade_out_pipeline(playbin: &gst::Element, fade_out_secs: u64, start_volume: f64) {
-    if fade_out_secs == 0 || start_volume <= 0.0 {
+fn fade_out_pipeline(playbin: &gst::Element, duration: Duration, start_volume: f64) {
+    if duration.is_zero() || start_volume <= 0.0 {
         let _ = playbin.set_state(gst::State::Null);
         return;
     }
 
     let started = Instant::now();
     loop {
-        let ratio = (started.elapsed().as_secs_f64() / fade_out_secs as f64).min(1.0);
+        let ratio = (started.elapsed().as_secs_f64() / duration.as_secs_f64()).min(1.0);
         playbin.set_property("volume", start_volume * (1.0 - ratio));
         if ratio >= 1.0 {
             break;
         }
-        thread::sleep(Duration::from_millis(FADE_TICK_MS));
+        let remaining = duration.saturating_sub(started.elapsed());
+        thread::sleep(remaining.min(Duration::from_millis(20)));
     }
     let _ = playbin.set_state(gst::State::Null);
 }

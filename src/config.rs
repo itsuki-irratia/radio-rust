@@ -33,6 +33,10 @@ pub fn default_programs_db_path() -> Result<PathBuf> {
     Ok(default_config_dir()?.join(DEFAULT_PROGRAMS_DB_FILE_NAME))
 }
 
+pub fn default_planner_db_path() -> Result<PathBuf> {
+    Ok(default_config_dir()?.join("planner.sqlite"))
+}
+
 pub fn default_service_socket_path() -> Result<PathBuf> {
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|path| !path.is_empty()) {
         return Ok(PathBuf::from(runtime_dir).join(DEFAULT_SERVICE_SOCKET_FILE_NAME));
@@ -75,6 +79,9 @@ pub fn load_app_config(config_path: &Path) -> Result<AppConfig> {
             AppConfig::default()
         } else {
             if !raw.contains("\"icecast\"") || !raw.contains("\"mcp\"") {
+                needs_save = true;
+            }
+            if !raw.contains("\"planner\"") {
                 needs_save = true;
             }
             if !raw.contains("\"fade\"")
@@ -285,6 +292,12 @@ fn validate_app_config(config: &AppConfig) -> Result<()> {
     }
     if config.mcp.port == 0 {
         bail!("Invalid MCP port 0. Use a port between 1 and 65535");
+    }
+    if config.planner.horizon_days == 0 || config.planner.horizon_days > 14 {
+        bail!("Invalid planner horizon_days {}. Use a value between 1 and 14", config.planner.horizon_days);
+    }
+    if config.planner.repeat_days > 365 {
+        bail!("Invalid planner repeat_days {}. Use a value between 0 and 365", config.planner.repeat_days);
     }
     for token in &config.mcp.tokens {
         if token.id.trim().is_empty() || token.name.trim().is_empty() || token.created_at.is_empty()

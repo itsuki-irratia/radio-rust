@@ -81,6 +81,7 @@ pub fn run_schedule_add(
         fade_out_secs: playback.fade_out_secs,
         volume: playback.volume,
         mute: playback.mute,
+        planner_key: None,
     };
     let next_id = insert_new_schedule_entry(&conn, &entry)?;
 
@@ -195,7 +196,7 @@ pub fn load_schedule(db_path: &Path) -> Result<ScheduleDb> {
     let conn = open_schedule_db(db_path)?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, file, at_rfc3339, fade_in_secs, fade_out_secs, volume, mute
+            "SELECT id, file, at_rfc3339, fade_in_secs, fade_out_secs, volume, mute, planner_key
              FROM schedule_entries
              ORDER BY at_unix_ms ASC, id ASC",
         )
@@ -251,7 +252,8 @@ fn init_schedule_schema(conn: &Connection) -> Result<()> {
             volume REAL NOT NULL DEFAULT 1.0,
             mute INTEGER NOT NULL DEFAULT 0 CHECK (mute IN (0, 1)),
             cron_id INTEGER,
-            cron_at_unix_ms INTEGER
+            cron_at_unix_ms INTEGER,
+            planner_key TEXT
         );
         CREATE INDEX IF NOT EXISTS schedule_entries_at_idx
             ON schedule_entries (at_unix_ms, id);
@@ -260,11 +262,15 @@ fn init_schedule_schema(conn: &Connection) -> Result<()> {
     .context("Failed to initialize schedule database schema")?;
     add_schedule_column_if_missing(conn, "cron_id", "INTEGER")?;
     add_schedule_column_if_missing(conn, "cron_at_unix_ms", "INTEGER")?;
+    add_schedule_column_if_missing(conn, "planner_key", "TEXT")?;
     conn.execute_batch(
         "
         CREATE UNIQUE INDEX IF NOT EXISTS schedule_entries_cron_occurrence_idx
             ON schedule_entries (cron_id, cron_at_unix_ms)
             WHERE cron_id IS NOT NULL AND cron_at_unix_ms IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS schedule_entries_planner_key_idx
+            ON schedule_entries (planner_key)
+            WHERE planner_key IS NOT NULL;
         ",
     )
     .context("Failed to initialize schedule cron occurrence index")?;
@@ -408,6 +414,7 @@ fn schedule_entry_from_row(row: &Row<'_>) -> rusqlite::Result<ScheduleEntry> {
         })?,
         volume: row.get(5)?,
         mute: mute != 0,
+        planner_key: row.get(7)?,
     })
 }
 

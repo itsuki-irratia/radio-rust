@@ -15,6 +15,8 @@ pub const DEFAULT_VOLUME: f64 = 1.0;
 pub const DEFAULT_FADE_IN_SECS: u64 = 5;
 pub const DEFAULT_FADE_OUT_SECS: u64 = 5;
 pub const DEFAULT_MCP_PORT: u16 = 3333;
+pub const DEFAULT_PLANNER_HORIZON_DAYS: u64 = 2;
+pub const DEFAULT_PLANNER_REPEAT_DAYS: u64 = 7;
 
 /// Playback values shared by scheduled and recurring entries.
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +45,8 @@ pub struct ScheduleEntry {
     pub volume: f64,
     #[serde(default)]
     pub mute: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_key: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -177,6 +181,32 @@ pub struct IcecastConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlannerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub music_dir: Option<String>,
+    #[serde(default)]
+    pub lists_dir: Option<String>,
+    #[serde(default = "default_planner_horizon_days")]
+    pub horizon_days: u64,
+    #[serde(default = "default_planner_repeat_days")]
+    pub repeat_days: u64,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            music_dir: None,
+            lists_dir: None,
+            horizon_days: DEFAULT_PLANNER_HORIZON_DAYS,
+            repeat_days: DEFAULT_PLANNER_REPEAT_DAYS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -270,6 +300,8 @@ pub struct AppConfig {
     pub icecast: IcecastConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub planner: PlannerConfig,
 }
 
 impl<'de> Deserialize<'de> for AppConfig {
@@ -291,6 +323,8 @@ impl<'de> Deserialize<'de> for AppConfig {
             icecast: IcecastConfig,
             #[serde(default)]
             mcp: McpConfig,
+            #[serde(default)]
+            planner: PlannerConfig,
         }
 
         #[derive(Default, Deserialize)]
@@ -325,6 +359,7 @@ impl<'de> Deserialize<'de> for AppConfig {
             time_signal: input.time_signal,
             icecast: input.icecast,
             mcp: input.mcp,
+            planner: input.planner,
         })
     }
 }
@@ -406,6 +441,14 @@ pub fn default_enabled() -> bool {
 
 pub fn default_mcp_port() -> u16 {
     DEFAULT_MCP_PORT
+}
+
+pub fn default_planner_horizon_days() -> u64 {
+    DEFAULT_PLANNER_HORIZON_DAYS
+}
+
+pub fn default_planner_repeat_days() -> u64 {
+    DEFAULT_PLANNER_REPEAT_DAYS
 }
 
 #[cfg(test)]

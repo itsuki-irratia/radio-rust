@@ -15,6 +15,9 @@ service with CLI controls for play, stop, mute, volume, and skip.
 - Fade the running service volume in or out from its current volume.
 - Start late scheduled local audio from the calculated playback position.
 - Use Linux-style cron expressions for recurring programming.
+- Plan and publish a continuous 24 h music schedule for Itsuki Irratia with
+  automatic horizon refill, track-duration indexing, escaletas and M3U8/XSPF
+  playlists.
 - Play a configurable Greenwich time signal at minute 00 of each hour.
 - Capture the radio output device and publish it to an Icecast server.
 - Control a running service through a Unix socket.
