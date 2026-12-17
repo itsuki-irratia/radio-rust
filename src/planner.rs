@@ -105,6 +105,10 @@ const EUSKERA_FOLDER: &str = "EUSKAL MUSIKA";
 const MAX_SCAN_FILES: usize = 200_000;
 const PLANNER_HISTORY_RETENTION_DAYS: i64 = 60;
 
+const MUSIKETAN_RATIO: f64 = 0.8;
+const MUSIKETAN_START_MIN: u32 = 17 * 60;
+const MUSIKETAN_END_MIN: u32 = 20 * 60;
+
 #[derive(Debug, Clone, Copy)]
 enum SlotKind {
     Group1Calm,
@@ -112,6 +116,7 @@ enum SlotKind {
     Group2Ratio,
     Group2General,
     Sobremesa,
+    Musiketan,
     Group3,
 }
 
@@ -124,57 +129,89 @@ struct SlotDef {
     kind: SlotKind,
 }
 
-const SLOTS: &[SlotDef] = &[
-    SlotDef {
-        id: "00-01-grupo01-calma",
-        name: "Grupo 01 · Noche tranquila",
-        start_min: 0,
-        end_min: 60,
-        kind: SlotKind::Group1Calm,
-    },
-    SlotDef {
-        id: "01-07-grupo01-prioridad",
-        name: "Grupo 01 · Prioridad bandas sonoras, clásica y jazz",
-        start_min: 60,
-        end_min: 420,
-        kind: SlotKind::Group1Priority,
-    },
-    SlotDef {
-        id: "07-13-grupo02-ratio",
-        name: "Grupo 02 · Tardes alegres (40 % euskera)",
-        start_min: 420,
-        end_min: 780,
-        kind: SlotKind::Group2Ratio,
-    },
-    SlotDef {
-        id: "13-15-grupo02",
-        name: "Grupo 02 · Tardes alegres",
-        start_min: 780,
-        end_min: 907,
-        kind: SlotKind::Group2General,
-    },
-    SlotDef {
-        id: "15-17-sobremesa",
-        name: "Sobremesa",
-        start_min: 907,
-        end_min: 1027,
-        kind: SlotKind::Sobremesa,
-    },
-    SlotDef {
-        id: "17-22-grupo03",
+fn slots_for_day(date: NaiveDate, musiketan_active: bool) -> Vec<SlotDef> {
+    let musiketan_day = musiketan_active
+        && matches!(
+            date.weekday(),
+            Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu
+        );
+    let sobremesa_end = if musiketan_day {
+        MUSIKETAN_START_MIN
+    } else {
+        17 * 60 + 7
+    };
+    let group3_start = if musiketan_day {
+        MUSIKETAN_END_MIN
+    } else {
+        17 * 60 + 7
+    };
+    let group3_id = if musiketan_day {
+        "20-22-grupo03"
+    } else {
+        "17-22-grupo03"
+    };
+    let mut slots = vec![
+        SlotDef {
+            id: "00-01-grupo01-calma",
+            name: "Grupo 01 · Noche tranquila",
+            start_min: 0,
+            end_min: 60,
+            kind: SlotKind::Group1Calm,
+        },
+        SlotDef {
+            id: "01-07-grupo01-prioridad",
+            name: "Grupo 01 · Prioridad bandas sonoras, clásica y jazz",
+            start_min: 60,
+            end_min: 420,
+            kind: SlotKind::Group1Priority,
+        },
+        SlotDef {
+            id: "07-13-grupo02-ratio",
+            name: "Grupo 02 · Tardes alegres (40 % euskera)",
+            start_min: 420,
+            end_min: 780,
+            kind: SlotKind::Group2Ratio,
+        },
+        SlotDef {
+            id: "13-15-grupo02",
+            name: "Grupo 02 · Tardes alegres",
+            start_min: 780,
+            end_min: 907,
+            kind: SlotKind::Group2General,
+        },
+        SlotDef {
+            id: "15-17-sobremesa",
+            name: "Sobremesa",
+            start_min: 907,
+            end_min: sobremesa_end,
+            kind: SlotKind::Sobremesa,
+        },
+    ];
+    if musiketan_day {
+        slots.push(SlotDef {
+            id: "17-20-musiketan",
+            name: "Musiketan · 80 %",
+            start_min: MUSIKETAN_START_MIN,
+            end_min: MUSIKETAN_END_MIN,
+            kind: SlotKind::Musiketan,
+        });
+    }
+    slots.push(SlotDef {
+        id: group3_id,
         name: "Grupo 03 · Noche con caña",
-        start_min: 1027,
+        start_min: group3_start,
         end_min: 1320,
         kind: SlotKind::Group3,
-    },
-    SlotDef {
+    });
+    slots.push(SlotDef {
         id: "22-24-grupo01-calma",
         name: "Grupo 01 · Noche tranquila",
         start_min: 1320,
         end_min: 1440,
         kind: SlotKind::Group1Calm,
-    },
-];
+    });
+    slots
+}
 
 #[derive(Debug, Clone)]
 struct Track {
@@ -188,6 +225,7 @@ struct Track {
 struct Library {
     tracks: Vec<Track>,
     folders: HashMap<String, Vec<usize>>,
+    musiketan: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +536,9 @@ fn build_slot_pool(kind: SlotKind, library: &Library, rng: &mut Rng) -> SlotPool
             SOBREMESA_FOLDERS,
             rng,
         )),
+        SlotKind::Musiketan => {
+            SlotPool::Single(TrackPool::new(library.musiketan.clone(), rng))
+        }
         SlotKind::Group3 => SlotPool::Single(TrackPool::new(
             combined_indices(library, GROUP3_FOLDERS),
             rng,
@@ -508,6 +549,7 @@ fn build_slot_pool(kind: SlotKind, library: &Library, rng: &mut Rng) -> SlotPool
 pub fn run_planner_configure(
     config_path: &Path,
     music_dir: Option<PathBuf>,
+    musiketan_dir: Option<PathBuf>,
     lists_dir: Option<PathBuf>,
     horizon_days: Option<u64>,
     repeat_days: Option<u64>,
@@ -522,6 +564,21 @@ pub fn run_planner_configure(
                     .with_context(|| format!("Failed to canonicalize {}", path.display()))?
                     .display()
                     .to_string(),
+            )
+        }
+        None => None,
+    };
+    let musiketan_dir = match musiketan_dir {
+        Some(path) => {
+            if !path.is_dir() {
+                bail!("MUSIKETAN music directory does not exist: {}", path.display());
+            }
+            Some(
+                path.canonicalize().with_context(|| {
+                    format!("Failed to canonicalize MUSIKETAN directory {}", path.display())
+                })?
+                .display()
+                .to_string(),
             )
         }
         None => None,
@@ -548,6 +605,9 @@ pub fn run_planner_configure(
         if let Some(dir) = music_dir {
             config.planner.music_dir = Some(dir);
         }
+        if let Some(dir) = musiketan_dir {
+            config.planner.musiketan_dir = Some(dir);
+        }
         if let Some(dir) = lists_dir {
             config.planner.lists_dir = Some(dir);
         }
@@ -561,8 +621,9 @@ pub fn run_planner_configure(
     })?;
 
     println!(
-        "Planner configured | music_dir {} | lists_dir {} | horizon_days {} | repeat_days {}",
+        "Planner configured | music_dir {} | musiketan_dir {} | lists_dir {} | horizon_days {} | repeat_days {}",
         config.planner.music_dir.as_deref().unwrap_or("none"),
+        config.planner.musiketan_dir.as_deref().unwrap_or("none"),
         config.planner.lists_dir.as_deref().unwrap_or("none"),
         config.planner.horizon_days,
         config.planner.repeat_days
@@ -609,17 +670,25 @@ pub fn run_planner_status(
         Some(path) => path,
         None => default_planner_db_path()?,
     };
-    let (indexed_tracks, total_duration_ms, last_planned_date) = if planner_db.exists() {
-        let conn = open_planner_db(&planner_db)?;
-        let stats = library_stats(&conn)?;
-        let last_date: Option<String> = conn
-            .query_row("SELECT MAX(date) FROM history", [], |row| row.get(0))
-            .optional()?
-            .flatten();
-        (stats.0, stats.1, last_date)
-    } else {
-        (0, 0, None)
-    };
+    let (indexed_tracks, total_duration_ms, musiketan_tracks, musiketan_duration_ms, last_planned_date) =
+        if planner_db.exists() {
+            let conn = open_planner_db(&planner_db)?;
+            let stats = library_stats(&conn)?;
+            let musiketan_stats = source_stats(&conn, "musiketan")?;
+            let last_date: Option<String> = conn
+                .query_row("SELECT MAX(date) FROM history", [], |row| row.get(0))
+                .optional()?
+                .flatten();
+            (
+                stats.0,
+                stats.1,
+                musiketan_stats.0,
+                musiketan_stats.1,
+                last_date,
+            )
+        } else {
+            (0, 0, 0, 0, None)
+        };
 
     let schedule_db = default_schedule_db_path()?;
     let now_ms = Local::now().timestamp_millis();
@@ -639,12 +708,15 @@ pub fn run_planner_status(
         let value = serde_json::json!({
             "enabled": config.planner.enabled,
             "music_dir": config.planner.music_dir,
+            "musiketan_dir": config.planner.musiketan_dir,
             "lists_dir": config.planner.lists_dir,
             "horizon_days": config.planner.horizon_days,
             "repeat_days": config.planner.repeat_days,
             "planner_db": planner_db.display().to_string(),
             "indexed_tracks": indexed_tracks,
             "indexed_duration_hours": (total_duration_ms as f64) / 3_600_000.0,
+            "musiketan_tracks": musiketan_tracks,
+            "musiketan_duration_hours": (musiketan_duration_ms as f64) / 3_600_000.0,
             "last_planned_date": last_planned_date,
             "upcoming_planner_entries": upcoming_planner_entries,
         });
@@ -656,18 +728,21 @@ pub fn run_planner_status(
     }
 
     println!(
-        "Planner | enabled {} | music_dir {} | lists_dir {} | horizon_days {} | repeat_days {}",
+        "Planner | enabled {} | music_dir {} | musiketan_dir {} | lists_dir {} | horizon_days {} | repeat_days {}",
         config.planner.enabled,
         config.planner.music_dir.as_deref().unwrap_or("none"),
+        config.planner.musiketan_dir.as_deref().unwrap_or("none"),
         config.planner.lists_dir.as_deref().unwrap_or("none"),
         config.planner.horizon_days,
         config.planner.repeat_days
     );
     println!(
-        "Index | db {} | tracks {} | duration {:.1} h | last_planned_date {}",
+        "Index | db {} | tracks {} | duration {:.1} h | musiketan_tracks {} | musiketan_duration {:.1} h | last_planned_date {}",
         planner_db.display(),
         indexed_tracks,
         (total_duration_ms as f64) / 3_600_000.0,
+        musiketan_tracks,
+        (musiketan_duration_ms as f64) / 3_600_000.0,
         last_planned_date.as_deref().unwrap_or("none")
     );
     println!("Schedule | upcoming planner entries {upcoming_planner_entries}");
@@ -689,7 +764,12 @@ pub fn run_planner_scan(
         Some(path) => path,
         None => default_planner_db_path()?,
     };
-    let summary = index_library(&planner_db, Path::new(music_dir), force)?;
+    let summary = index_library(
+        &planner_db,
+        Path::new(music_dir),
+        config.planner.musiketan_dir.as_deref().map(Path::new),
+        force,
+    )?;
     println!(
         "Indexed {} tracks ({:.1} h) in {} in {:.1}s | added {} | updated {} | removed {}",
         summary.total_tracks,
@@ -728,12 +808,14 @@ pub fn run_planner_generate(
     if dry_run {
         let conn = open_planner_db(&planner_db)?;
         let library = load_library(&conn)?;
+        let musiketan_active = validate_musiketan(&config, &library)?;
         let day = plan_day(
             &library,
             &conn,
             date,
             Local::now().timestamp_millis(),
             config.planner.repeat_days,
+            musiketan_active,
         )?;
         print!("{}", render_escaleta(&day));
     } else {
@@ -870,6 +952,7 @@ fn generate_date(
     if library.tracks.is_empty() {
         bail!("Planner library index is empty; run `radio-rust planner scan`");
     }
+    let musiketan_active = validate_musiketan(config, &library)?;
 
     let date_text = date.format("%Y-%m-%d").to_string();
     if !dry_run {
@@ -881,7 +964,14 @@ fn generate_date(
     } else {
         local_datetime(date, 0)?.timestamp_millis()
     };
-    let day = plan_day(&library, &planner_conn, date, now_ms, config.planner.repeat_days)?;
+    let day = plan_day(
+        &library,
+        &planner_conn,
+        date,
+        now_ms,
+        config.planner.repeat_days,
+        musiketan_active,
+    )?;
 
     let block_count = day.blocks.len();
     let track_count: usize = day.blocks.iter().map(|block| block.tracks.len()).sum();
@@ -988,12 +1078,92 @@ fn publish_history(conn: &mut Connection, day: &PlannedDay) -> Result<()> {
     Ok(())
 }
 
+fn plan_musiketan_block(
+    library: &Library,
+    slot: &SlotDef,
+    start_ms: i64,
+    slot_end: i64,
+    rng: &mut Rng,
+    used_day: &mut HashSet<usize>,
+    excluded: &HashSet<String>,
+) -> Result<PlannedBlock> {
+    let split_ms = (start_ms
+        + (((slot_end - start_ms) as f64) * MUSIKETAN_RATIO).round() as i64)
+        .clamp(start_ms, slot_end);
+    let mut tracks = Vec::new();
+
+    let mut musiketan_pool = TrackPool::new(library.musiketan.clone(), rng);
+    let mut cursor_ms = start_ms;
+    let mut last_series: Option<String> = None;
+    while cursor_ms < split_ms {
+        let Some(index) = musiketan_pool.take(
+            library,
+            used_day,
+            excluded,
+            last_series.as_deref(),
+        ) else {
+            bail!("Not enough MUSIKETAN tracks to fill slot {}", slot.id);
+        };
+        let track = &library.tracks[index];
+        if track.duration_ms <= 0 {
+            continue;
+        }
+        used_day.insert(index);
+        last_series = Some(track.series.clone());
+        tracks.push(PlannedTrack {
+            path: track.path.clone(),
+            folder: track.folder.clone(),
+            duration_ms: track.duration_ms,
+            euskera: track.euskera,
+            at_ms: cursor_ms,
+        });
+        cursor_ms = cursor_ms
+            .checked_add(track.duration_ms)
+            .context("Planner duration overflow")?;
+    }
+
+    let mut other_pool = TrackPool::new(combined_indices(library, GROUP3_FOLDERS), rng);
+    let mut cursor_ms = split_ms;
+    let mut last_series: Option<String> = None;
+    while cursor_ms < slot_end {
+        let Some(index) = other_pool.take(library, used_day, excluded, last_series.as_deref())
+        else {
+            bail!("Not enough tracks to fill planner slot {}", slot.id);
+        };
+        let track = &library.tracks[index];
+        if track.duration_ms <= 0 {
+            continue;
+        }
+        used_day.insert(index);
+        last_series = Some(track.series.clone());
+        tracks.push(PlannedTrack {
+            path: track.path.clone(),
+            folder: track.folder.clone(),
+            duration_ms: track.duration_ms,
+            euskera: track.euskera,
+            at_ms: cursor_ms,
+        });
+        cursor_ms = cursor_ms
+            .checked_add(track.duration_ms)
+            .context("Planner duration overflow")?;
+    }
+
+    Ok(PlannedBlock {
+        slot_id: slot.id,
+        slot_name: slot.name,
+        start_ms,
+        end_ms: slot_end,
+        tracks,
+    })
+}
+
 fn plan_day(
     library: &Library,
     conn: &Connection,
     date: NaiveDate,
     now_ms: i64,
     repeat_days: u64,
+    musiketan_active: bool,
 ) -> Result<PlannedDay> {
     let now_date = Local
         .timestamp_millis_opt(now_ms)
@@ -1012,7 +1182,7 @@ fn plan_day(
     let mut rng = Rng::new(seed);
     let mut blocks = Vec::new();
 
-    for slot in SLOTS {
+    for slot in slots_for_day(date, musiketan_active) {
         if matches!(slot.kind, SlotKind::Group2General)
             && !matches!(
                 date.weekday(),
@@ -1032,6 +1202,20 @@ fn plan_day(
             slot_start
         };
         if start_ms >= slot_end {
+            continue;
+        }
+
+        if matches!(slot.kind, SlotKind::Musiketan) {
+            let block = plan_musiketan_block(
+                library,
+                &slot,
+                start_ms,
+                slot_end,
+                &mut rng,
+                &mut used_day,
+                &excluded,
+            )?;
+            blocks.push(block);
             continue;
         }
 
@@ -1348,6 +1532,7 @@ fn open_planner_db(path: &Path) -> Result<Connection> {
             duration_ms INTEGER NOT NULL,
             series TEXT NOT NULL,
             euskera INTEGER NOT NULL CHECK (euskera IN (0, 1)),
+            source TEXT NOT NULL DEFAULT 'main',
             mtime_ns INTEGER NOT NULL,
             size INTEGER NOT NULL
         );
@@ -1363,6 +1548,32 @@ fn open_planner_db(path: &Path) -> Result<Connection> {
         ",
     )
     .context("Failed to initialize planner database schema")?;
+    let has_source = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(tracks)")
+            .context("Failed to inspect planner tracks schema")?;
+        let mut rows = stmt.query([]).context("Failed to query planner tracks schema")?;
+        let mut found = false;
+        while let Some(row) = rows.next().context("Failed to read planner tracks schema")? {
+            let name: String = row.get(1).context("Invalid PRAGMA table_info row")?;
+            if name == "source" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_source {
+        conn.execute(
+            "ALTER TABLE tracks ADD COLUMN source TEXT NOT NULL DEFAULT 'main'",
+            [],
+        )
+        .context("Failed to migrate planner tracks source column")?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS tracks_source_idx ON tracks (source);",
+    )
+    .context("Failed to create planner tracks source index")?;
     Ok(conn)
 }
 
@@ -1375,15 +1586,38 @@ fn library_stats(conn: &Connection) -> Result<(i64, i64)> {
     Ok((count, total))
 }
 
+fn source_stats(conn: &Connection, source: &str) -> Result<(i64, i64)> {
+    let (count, total): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(duration_ms), 0) FROM tracks WHERE source = ?1",
+        params![source],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((count, total))
+}
+
+fn validate_musiketan(config: &AppConfig, library: &Library) -> Result<bool> {
+    let Some(dir) = config.planner.musiketan_dir.as_deref() else {
+        return Ok(false);
+    };
+    if !Path::new(dir).is_dir() {
+        bail!("Planner MUSIKETAN directory is unavailable: {dir}");
+    }
+    if library.musiketan.is_empty() {
+        bail!("Planner MUSIKETAN library index is empty; run `radio-rust planner scan`");
+    }
+    Ok(true)
+}
+
 fn load_library(conn: &Connection) -> Result<Library> {
     let mut stmt = conn.prepare(
-        "SELECT path, folder, duration_ms, series, euskera
+        "SELECT path, folder, duration_ms, series, euskera, source
          FROM tracks
          WHERE duration_ms > 0
          ORDER BY path ASC",
     )?;
     let mut tracks = Vec::new();
     let mut folders: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut musiketan = Vec::new();
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -1391,53 +1625,89 @@ fn load_library(conn: &Connection) -> Result<Library> {
             row.get::<_, i64>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
         ))
     })?;
     for row in rows {
-        let (path, folder, duration_ms, series, euskera) = row?;
+        let (path, folder, duration_ms, series, euskera, source) = row?;
         let index = tracks.len();
-        folders.entry(folder.clone()).or_default().push(index);
+        if source == "musiketan" {
+            musiketan.push(index);
+        } else {
+            folders.entry(folder.clone()).or_default().push(index);
+        }
         tracks.push(Track {
             path,
             folder,
             duration_ms,
             series,
-            euskera: euskera != 0,
+            euskera: source != "musiketan" && euskera != 0,
         });
     }
-    Ok(Library { tracks, folders })
+    Ok(Library {
+        tracks,
+        folders,
+        musiketan,
+    })
 }
 
-fn index_library(db_path: &Path, music_dir: &Path, force: bool) -> Result<ScanSummary> {
+fn index_library(
+    db_path: &Path,
+    music_dir: &Path,
+    musiketan_dir: Option<&Path>,
+    force: bool,
+) -> Result<ScanSummary> {
     if !music_dir.is_dir() {
         bail!("Music directory does not exist: {}", music_dir.display());
+    }
+    if let Some(dir) = musiketan_dir {
+        if !dir.is_dir() {
+            bail!("MUSIKETAN music directory does not exist: {}", dir.display());
+        }
     }
     let root = music_dir
         .canonicalize()
         .with_context(|| format!("Failed to canonicalize music directory {}", music_dir.display()))?;
+    let musiketan_root = match musiketan_dir {
+        Some(dir) => Some(dir.canonicalize().with_context(|| {
+            format!("Failed to canonicalize MUSIKETAN music directory {}", dir.display())
+        })?),
+        None => None,
+    };
     let started = std::time::Instant::now();
     let mut conn = open_planner_db(db_path)?;
-    let existing: HashMap<String, (i64, i64)> = {
-        let mut stmt = conn.prepare("SELECT path, mtime_ns, size FROM tracks")?;
+    let existing: HashMap<String, (i64, i64, String)> = {
+        let mut stmt = conn.prepare("SELECT path, mtime_ns, size, source FROM tracks")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?;
         let mut map = HashMap::new();
         for row in rows {
-            let (path, mtime_ns, size) = row?;
-            map.insert(path, (mtime_ns, size));
+            let (path, mtime_ns, size, source) = row?;
+            map.insert(path, (mtime_ns, size, source));
         }
         map
     };
 
-    let mut files = Vec::new();
-    collect_audio_files(&root, &mut files)?;
-    if files.len() > MAX_SCAN_FILES {
-        bail!("Music library exceeds the {MAX_SCAN_FILES} file limit");
+    let mut files: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut roots: Vec<(&str, &Path)> = vec![("main", root.as_path())];
+    if let Some(root_path) = musiketan_root.as_deref() {
+        roots.push(("musiketan", root_path));
+    }
+    for (source, root_path) in roots {
+        let mut root_files = Vec::new();
+        collect_audio_files(root_path, &mut root_files)?;
+        for (folder, path) in root_files {
+            files.push((source.to_string(), folder, path));
+            if files.len() > MAX_SCAN_FILES {
+                bail!("Music library exceeds the {MAX_SCAN_FILES} file limit");
+            }
+        }
     }
 
     let mut visited = HashSet::with_capacity(files.len());
@@ -1448,7 +1718,7 @@ fn index_library(db_path: &Path, music_dir: &Path, force: bool) -> Result<ScanSu
     let transaction = conn
         .transaction()
         .context("Failed to start planner scan transaction")?;
-    for (folder, path) in files {
+    for (source, folder, path) in files {
         let path_string = path.display().to_string();
         visited.insert(path_string.clone());
         let metadata = match fs::metadata(&path) {
@@ -1464,8 +1734,8 @@ fn index_library(db_path: &Path, music_dir: &Path, force: bool) -> Result<ScanSu
             .saturating_mul(1_000_000_000)
             .saturating_add(metadata.mtime_nsec());
         let size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
-        let known = existing.get(&path_string).copied();
-        if !force && known == Some((mtime_ns, size)) {
+        let known = existing.get(&path_string).cloned();
+        if !force && known == Some((mtime_ns, size, source.clone())) {
             continue;
         }
         let duration_ms = match audio_duration_ms(&path) {
@@ -1478,28 +1748,35 @@ fn index_library(db_path: &Path, music_dir: &Path, force: bool) -> Result<ScanSu
             }
         };
         let series = series_key(&path);
-        let euskera = if folder == EUSKERA_FOLDER { 1 } else { 0 };
-        transaction.execute(
-            "INSERT INTO tracks (path, folder, duration_ms, series, euskera, mtime_ns, size)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(path) DO UPDATE SET
-                folder = excluded.folder,
-                duration_ms = excluded.duration_ms,
-                series = excluded.series,
-                euskera = excluded.euskera,
-                mtime_ns = excluded.mtime_ns,
-                size = excluded.size",
-            params![
-                &path_string,
-                &folder,
-                duration_ms,
-                &series,
-                euskera,
-                mtime_ns,
-                size,
-            ],
-        )
-        .with_context(|| format!("Failed to index {}", path.display()))?;
+        let euskera = if source == "main" && folder == EUSKERA_FOLDER {
+            1
+        } else {
+            0
+        };
+        transaction
+            .execute(
+                "INSERT INTO tracks (path, folder, duration_ms, series, euskera, source, mtime_ns, size)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(path) DO UPDATE SET
+                    folder = excluded.folder,
+                    duration_ms = excluded.duration_ms,
+                    series = excluded.series,
+                    euskera = excluded.euskera,
+                    source = excluded.source,
+                    mtime_ns = excluded.mtime_ns,
+                    size = excluded.size",
+                params![
+                    &path_string,
+                    &folder,
+                    duration_ms,
+                    &series,
+                    euskera,
+                    &source,
+                    mtime_ns,
+                    size,
+                ],
+            )
+            .with_context(|| format!("Failed to index {}", path.display()))?;
         if known.is_some() {
             updated += 1;
         } else {
@@ -1833,7 +2110,11 @@ mod tests {
         for folder in GROUP3_FOLDERS {
             add(folder, 60, 600_000);
         }
-        Library { tracks, folders }
+        Library {
+            tracks,
+            folders,
+            musiketan: Vec::new(),
+        }
     }
 
     #[test]
@@ -1872,7 +2153,7 @@ mod tests {
 
         let monday = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
         let monday_start = local_datetime(monday, 0).unwrap().timestamp_millis();
-        let monday_plan = plan_day(&library, &conn, monday, monday_start, 0).unwrap();
+        let monday_plan = plan_day(&library, &conn, monday, monday_start, 0, false).unwrap();
         assert!(!monday_plan
             .blocks
             .iter()
@@ -1886,11 +2167,72 @@ mod tests {
 
         let friday = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
         let friday_start = local_datetime(friday, 0).unwrap().timestamp_millis();
-        let friday_plan = plan_day(&library, &conn, friday, friday_start, 0).unwrap();
+        let friday_plan = plan_day(&library, &conn, friday, friday_start, 0, false).unwrap();
         assert!(friday_plan
             .blocks
             .iter()
             .any(|block| block.slot_id == "13-15-grupo02"));
+    }
+
+    #[test]
+    fn musiketan_slot_applies_monday_to_thursday_at_80_percent_time() {
+        let mut library = test_library();
+        let musiketan_index = library.tracks.len();
+        library.tracks.push(Track {
+            path: "/musiketan/70_80_90/MUSIKETAN_01.mp3".to_string(),
+            folder: "70_80_90".to_string(),
+            duration_ms: 14_000_000,
+            series: "MUSIKETAN_01".to_string(),
+            euskera: false,
+        });
+        library.musiketan.push(musiketan_index);
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (id INTEGER PRIMARY KEY, date TEXT NOT NULL, slot TEXT NOT NULL, path TEXT NOT NULL);",
+        )
+        .unwrap();
+
+        let thursday = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let thursday_start = local_datetime(thursday, 0).unwrap().timestamp_millis();
+        let plan = plan_day(&library, &conn, thursday, thursday_start, 0, true).unwrap();
+        let block = plan
+            .blocks
+            .iter()
+            .find(|block| block.slot_id == "17-20-musiketan")
+            .unwrap();
+        assert_eq!(format_time(block.start_ms), "17:00:00");
+        assert_eq!(format_time(block.end_ms), "20:00:00");
+        let first = block.tracks.first().unwrap();
+        assert_eq!(first.path, "/musiketan/70_80_90/MUSIKETAN_01.mp3");
+        assert_eq!(first.at_ms, block.start_ms);
+        let split = local_datetime(thursday, 19 * 60 + 24).unwrap().timestamp_millis();
+        let other = block
+            .tracks
+            .iter()
+            .find(|track| track.at_ms >= split)
+            .unwrap();
+        assert_eq!(other.at_ms, split);
+        assert_ne!(other.path, first.path);
+        let sobremesa = plan
+            .blocks
+            .iter()
+            .find(|block| block.slot_id == "15-17-sobremesa")
+            .unwrap();
+        assert_eq!(format_time(sobremesa.end_ms), "17:00:00");
+
+        let friday = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let friday_start = local_datetime(friday, 0).unwrap().timestamp_millis();
+        let friday_plan = plan_day(&library, &conn, friday, friday_start, 0, true).unwrap();
+        assert!(!friday_plan
+            .blocks
+            .iter()
+            .any(|block| block.slot_id == "17-20-musiketan"));
+        let friday_sobremesa = friday_plan
+            .blocks
+            .iter()
+            .find(|block| block.slot_id == "15-17-sobremesa")
+            .unwrap();
+        assert_eq!(format_time(friday_sobremesa.end_ms), "17:07:00");
     }
 
     #[test]
@@ -1903,7 +2245,7 @@ mod tests {
         .unwrap();
         let date = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
         let start = local_datetime(date, 0).unwrap().timestamp_millis();
-        let plan = plan_day(&library, &conn, date, start, 0).unwrap();
+        let plan = plan_day(&library, &conn, date, start, 0, false).unwrap();
         let mut seen = HashSet::new();
         for block in &plan.blocks {
             for track in &block.tracks {

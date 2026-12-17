@@ -187,6 +187,8 @@ pub struct PlannerConfig {
     #[serde(default)]
     pub music_dir: Option<String>,
     #[serde(default)]
+    pub musiketan_dir: Option<String>,
+    #[serde(default)]
     pub lists_dir: Option<String>,
     #[serde(default = "default_planner_horizon_days")]
     pub horizon_days: u64,
@@ -199,6 +201,7 @@ impl Default for PlannerConfig {
         Self {
             enabled: false,
             music_dir: None,
+            musiketan_dir: None,
             lists_dir: None,
             horizon_days: DEFAULT_PLANNER_HORIZON_DAYS,
             repeat_days: DEFAULT_PLANNER_REPEAT_DAYS,

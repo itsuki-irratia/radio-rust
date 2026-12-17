@@ -253,3 +253,11 @@ service example.
 ## License
 
 This project is licensed under the GNU General Public License version 3.0 only. See `LICENSE`.
+
+## Planner musical
+
+El planner de `radio-rust` mantiene la programación musical 24 h y el schedule
+de emisión. Índice y configuración se guardan en `~/.config/radio-rust`; el
+detalle de comandos está en `CLI.md`. De lunes a jueves, de 17:00 a 20:00, el
+80 % del tiempo del bloque se elige de `planner.musiketan_dir` (MUSIKETAN) y el
+20 % restante del grupo 03; el resto de franjas mantiene la parrilla habitual.

@@ -354,6 +354,7 @@ fn run_planner_command(command: PlannerCommands) -> Result<()> {
     match command {
         PlannerCommands::Configure {
             music_dir,
+            musiketan_dir,
             lists_dir,
             horizon_days,
             repeat_days,
@@ -361,6 +362,7 @@ fn run_planner_command(command: PlannerCommands) -> Result<()> {
         } => run_planner_configure(
             &resolve_config_path(config)?,
             music_dir,
+            musiketan_dir,
             lists_dir,
             horizon_days,
             repeat_days,

@@ -147,6 +147,8 @@ pub enum PlannerCommands {
         #[arg(long)]
         music_dir: Option<PathBuf>,
         #[arg(long)]
+        musiketan_dir: Option<PathBuf>,
+        #[arg(long)]
         lists_dir: Option<PathBuf>,
         #[arg(long)]
         horizon_days: Option<u64>,

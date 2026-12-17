@@ -342,9 +342,16 @@ fn process_pending_service_commands(
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                let directive = handle_service_stream(stream, overrides, state, queued_items)?;
-                aggregate = merge_service_directive(aggregate, directive);
                 processed += 1;
+                let directive = match handle_service_stream(stream, overrides, state, queued_items)
+                {
+                    Ok(directive) => directive,
+                    Err(error) => {
+                        eprintln!("Ignoring service command connection error: {error:#}");
+                        continue;
+                    }
+                };
+                aggregate = merge_service_directive(aggregate, directive);
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => break,
             Err(error) => return Err(error).context("Service socket accept failed"),
@@ -407,12 +414,12 @@ fn handle_service_stream(
 
     let (response, directive) =
         handle_service_command(command.trim(), overrides, state, queued_items)?;
-    stream
+    let write_result = stream
         .write_all(response.as_bytes())
-        .context("Failed writing service response")?;
-    stream
-        .flush()
-        .context("Failed flushing service response stream")?;
+        .and_then(|_| stream.flush());
+    if let Err(error) = write_result {
+        eprintln!("Ignoring service response write error: {error}");
+    }
     Ok(directive)
 }
 
