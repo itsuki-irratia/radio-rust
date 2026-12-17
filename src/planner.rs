@@ -226,6 +226,7 @@ struct Library {
     tracks: Vec<Track>,
     folders: HashMap<String, Vec<usize>>,
     musiketan: Vec<usize>,
+    musiketan_folders: HashMap<String, Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +356,16 @@ struct BalancedPool {
 }
 
 impl BalancedPool {
+    fn from_pools(pools: Vec<TrackPool>, rng: &mut Rng) -> Self {
+        let count = pools.len();
+        let turn = if count == 0 {
+            0
+        } else {
+            (rng.next_u64() as usize) % count
+        };
+        Self { pools, turn }
+    }
+
     fn new(library: &Library, folders: &[&str], rng: &mut Rng) -> Self {
         let mut pools = Vec::new();
         for folder in folders {
@@ -366,7 +377,21 @@ impl BalancedPool {
             }
             pools.push(TrackPool::new(indices.clone(), rng));
         }
-        Self { pools, turn: 0 }
+        Self::from_pools(pools, rng)
+    }
+
+    fn from_folder_map(folders: &HashMap<String, Vec<usize>>, rng: &mut Rng) -> Self {
+        let mut names: Vec<&String> = folders
+            .iter()
+            .filter(|(_, indices)| !indices.is_empty())
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        let pools = names
+            .into_iter()
+            .map(|name| TrackPool::new(folders[name].clone(), rng))
+            .collect();
+        Self::from_pools(pools, rng)
     }
 
     fn take(
@@ -393,15 +418,14 @@ impl BalancedPool {
 
 struct PriorityMixPool {
     priority: BalancedPool,
-    other: TrackPool,
+    other: BalancedPool,
     picks: usize,
 }
 
 impl PriorityMixPool {
     fn new(library: &Library, rng: &mut Rng) -> Self {
         let priority = BalancedPool::new(library, GROUP1_PRIORITY_FOLDERS, rng);
-        let other_indices = combined_indices(library, GROUP1_OTHER_FOLDERS);
-        let other = TrackPool::new(other_indices, rng);
+        let other = BalancedPool::new(library, GROUP1_OTHER_FOLDERS, rng);
         Self {
             priority,
             other,
@@ -435,7 +459,7 @@ impl PriorityMixPool {
 
 struct RatioPool {
     euskera: TrackPool,
-    other: TrackPool,
+    other: BalancedPool,
     total: usize,
     euskera_count: usize,
 }
@@ -447,10 +471,9 @@ impl RatioPool {
             .get(EUSKERA_FOLDER)
             .cloned()
             .unwrap_or_default();
-        let other_indices = combined_indices(library, GROUP2_OTHER_FOLDERS);
         Self {
             euskera: TrackPool::new(euskera_indices, rng),
-            other: TrackPool::new(other_indices, rng),
+            other: BalancedPool::new(library, GROUP2_OTHER_FOLDERS, rng),
             total: 0,
             euskera_count: 0,
         }
@@ -509,28 +532,16 @@ impl SlotPool {
     }
 }
 
-fn combined_indices(library: &Library, folders: &[&str]) -> Vec<usize> {
-    let mut indices = Vec::new();
-    for folder in folders {
-        if let Some(folder_indices) = library.folders.get(*folder) {
-            indices.extend(folder_indices.iter().copied());
-        }
-    }
-    indices
-}
-
 fn build_slot_pool(kind: SlotKind, library: &Library, rng: &mut Rng) -> SlotPool {
     match kind {
-        SlotKind::Group1Calm => SlotPool::Single(TrackPool::new(
-            combined_indices(library, GROUP1_FOLDERS),
-            rng,
-        )),
+        SlotKind::Group1Calm => {
+            SlotPool::Balanced(BalancedPool::new(library, GROUP1_FOLDERS, rng))
+        }
         SlotKind::Group1Priority => SlotPool::PriorityMix(PriorityMixPool::new(library, rng)),
         SlotKind::Group2Ratio => SlotPool::Ratio(RatioPool::new(library, rng)),
-        SlotKind::Group2General => SlotPool::Single(TrackPool::new(
-            combined_indices(library, GROUP2_FOLDERS),
-            rng,
-        )),
+        SlotKind::Group2General => {
+            SlotPool::Balanced(BalancedPool::new(library, GROUP2_FOLDERS, rng))
+        }
         SlotKind::Sobremesa => SlotPool::Balanced(BalancedPool::new(
             library,
             SOBREMESA_FOLDERS,
@@ -539,10 +550,9 @@ fn build_slot_pool(kind: SlotKind, library: &Library, rng: &mut Rng) -> SlotPool
         SlotKind::Musiketan => {
             SlotPool::Single(TrackPool::new(library.musiketan.clone(), rng))
         }
-        SlotKind::Group3 => SlotPool::Single(TrackPool::new(
-            combined_indices(library, GROUP3_FOLDERS),
-            rng,
-        )),
+        SlotKind::Group3 => {
+            SlotPool::Balanced(BalancedPool::new(library, GROUP3_FOLDERS, rng))
+        }
     }
 }
 
@@ -1092,7 +1102,7 @@ fn plan_musiketan_block(
         .clamp(start_ms, slot_end);
     let mut tracks = Vec::new();
 
-    let mut musiketan_pool = TrackPool::new(library.musiketan.clone(), rng);
+    let mut musiketan_pool = BalancedPool::from_folder_map(&library.musiketan_folders, rng);
     let mut cursor_ms = start_ms;
     let mut last_series: Option<String> = None;
     while cursor_ms < split_ms {
@@ -1122,7 +1132,7 @@ fn plan_musiketan_block(
             .context("Planner duration overflow")?;
     }
 
-    let mut other_pool = TrackPool::new(combined_indices(library, GROUP3_FOLDERS), rng);
+    let mut other_pool = BalancedPool::new(library, GROUP3_FOLDERS, rng);
     let mut cursor_ms = split_ms;
     let mut last_series: Option<String> = None;
     while cursor_ms < slot_end {
@@ -1618,6 +1628,7 @@ fn load_library(conn: &Connection) -> Result<Library> {
     let mut tracks = Vec::new();
     let mut folders: HashMap<String, Vec<usize>> = HashMap::new();
     let mut musiketan = Vec::new();
+    let mut musiketan_folders: HashMap<String, Vec<usize>> = HashMap::new();
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -1633,6 +1644,10 @@ fn load_library(conn: &Connection) -> Result<Library> {
         let index = tracks.len();
         if source == "musiketan" {
             musiketan.push(index);
+            musiketan_folders
+                .entry(folder.clone())
+                .or_default()
+                .push(index);
         } else {
             folders.entry(folder.clone()).or_default().push(index);
         }
@@ -1648,6 +1663,7 @@ fn load_library(conn: &Connection) -> Result<Library> {
         tracks,
         folders,
         musiketan,
+        musiketan_folders,
     })
 }
 
@@ -2114,6 +2130,7 @@ mod tests {
             tracks,
             folders,
             musiketan: Vec::new(),
+            musiketan_folders: HashMap::new(),
         }
     }
 
@@ -2186,6 +2203,9 @@ mod tests {
             euskera: false,
         });
         library.musiketan.push(musiketan_index);
+        library
+            .musiketan_folders
+            .insert("70_80_90".to_string(), vec![musiketan_index]);
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE history (id INTEGER PRIMARY KEY, date TEXT NOT NULL, slot TEXT NOT NULL, path TEXT NOT NULL);",
@@ -2250,6 +2270,13 @@ mod tests {
         for block in &plan.blocks {
             for track in &block.tracks {
                 assert!(seen.insert(track.path.clone()), "repeated track {}", track.path);
+            }
+            for pair in block.tracks.windows(2) {
+                assert_ne!(
+                    pair[0].folder, pair[1].folder,
+                    "adjacent tracks from the same folder in {}",
+                    block.slot_id
+                );
             }
         }
         let morning = plan

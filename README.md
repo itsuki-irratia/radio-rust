@@ -261,3 +261,6 @@ de emisión. Índice y configuración se guardan en `~/.config/radio-rust`; el
 detalle de comandos está en `CLI.md`. De lunes a jueves, de 17:00 a 20:00, el
 80 % del tiempo del bloque se elige de `planner.musiketan_dir` (MUSIKETAN) y el
 20 % restante del grupo 03; el resto de franjas mantiene la parrilla habitual.
+La selección de carpetas se reparte por rondas equilibradas: no hay dos pistas
+seguidas de la misma carpeta y todas las carpetas no vacías tienen presencia
+regular.

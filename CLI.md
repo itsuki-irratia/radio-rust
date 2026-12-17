@@ -213,6 +213,12 @@ separately (source `musiketan`) and are not mixed into the normal group pools.
 The MP4 files in `MUSIKETAN` are ignored because radio-rust only indexes its
 supported audio extensions.
 
+All group selections rotate folders in balanced rounds instead of drawing the
+whole block from one large folder: consecutive tracks do not come from the same
+folder, and each non-empty folder is represented evenly. This applies to
+Groups 01/02/03, the 40/60 morning ratio, sobremesa, the Group 03 part of the
+Musiketan block and the Musiketan folders themselves.
+
 Scan or refresh the library index. MP3 files use a fast header/Xing duration
 parser; other supported audio formats fall back to `ffprobe`:
 
