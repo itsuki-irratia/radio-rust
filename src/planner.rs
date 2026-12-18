@@ -49,6 +49,8 @@ struct PlannedTrack {
     duration_ms: i64,
     euskera: bool,
     at_ms: i64,
+    fade_in: bool,
+    fade_out: bool,
 }
 
 struct PlannedBlock {
@@ -843,6 +845,8 @@ pub fn run_planner_generate(
         let conn = open_planner_db(&planner_db)?;
         let library = load_library(&conn, &plan)?;
         let musiketan_active = validate_musiketan(&config, &library, &plan, date)?;
+        let day_start_overrun_ms =
+            previous_day_overrun_ms(&schedule_db, &conn, date, timezone)?;
         let day = plan_day(
             &plan,
             &library,
@@ -852,6 +856,7 @@ pub fn run_planner_generate(
             Utc::now().timestamp_millis(),
             config.planner.repeat_days,
             musiketan_active,
+            day_start_overrun_ms,
         )?;
         print!("{}", render_escaleta(&day, timezone));
     } else {
@@ -1000,6 +1005,8 @@ fn generate_date(
     } else {
         local_datetime(timezone, date, 0)?.timestamp_millis()
     };
+    let day_start_overrun_ms =
+        previous_day_overrun_ms(schedule_db, &planner_conn, date, timezone)?;
     let day = plan_day(
         &plan,
         &library,
@@ -1009,6 +1016,7 @@ fn generate_date(
         now_ms,
         config.planner.repeat_days,
         musiketan_active,
+        day_start_overrun_ms,
     )?;
 
     let block_count = day.blocks.len();
@@ -1036,7 +1044,7 @@ fn generate_date(
         .context("Planner lists_dir is not configured")?;
     let escaleta_path = write_playlist_outputs(Path::new(lists_dir), &day, timezone)?;
 
-    publish_schedule_entries(schedule_db, config, &day, timezone)?;
+    publish_schedule_entries(schedule_db, config, &day, timezone, plan.keep_full_tracks)?;
     publish_history(&mut planner_conn, &day)?;
 
     Ok(GeneratedDay {
@@ -1048,11 +1056,62 @@ fn generate_date(
     })
 }
 
+fn previous_day_overrun_ms(
+    schedule_db: &Path,
+    planner_conn: &Connection,
+    date: NaiveDate,
+    timezone: Tz,
+) -> Result<i64> {
+    if !schedule_db.exists() {
+        return Ok(0);
+    }
+    let day_start = local_datetime(timezone, date, 0)?.timestamp_millis();
+    let lower = day_start.saturating_sub(24 * 60 * 60 * 1000);
+    let schedule_conn = open_schedule_db(schedule_db)?;
+    let last: Option<(i64, String)> = schedule_conn
+        .query_row(
+            "SELECT at_unix_ms, file FROM schedule_entries
+             WHERE at_unix_ms < ?1 AND at_unix_ms >= ?2
+             ORDER BY at_unix_ms DESC, id DESC LIMIT 1",
+            params![day_start, lower],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((at_ms, file)) = last else {
+        return Ok(0);
+    };
+    let duration_ms: Option<i64> = planner_conn
+        .query_row(
+            "SELECT duration_ms FROM tracks WHERE path = ?1",
+            params![&file],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let duration_ms = match duration_ms {
+        Some(duration) if duration > 0 => duration,
+        _ => {
+            let path = Path::new(&file);
+            if file.starts_with("http://")
+                || file.starts_with("https://")
+                || !path.is_file()
+            {
+                return Ok(0);
+            }
+            match audio_duration_ms(path) {
+                Ok(duration) if duration > 0 => duration,
+                _ => return Ok(0),
+            }
+        }
+    };
+    Ok((at_ms.saturating_add(duration_ms) - day_start).max(0))
+}
+
 fn publish_schedule_entries(
     schedule_db: &Path,
     config: &AppConfig,
     day: &PlannedDay,
     timezone: Tz,
+    keep_full_tracks: bool,
 ) -> Result<()> {
     let mut conn = open_schedule_db(schedule_db)?;
     let transaction = conn
@@ -1065,8 +1124,7 @@ fn publish_schedule_entries(
         params![prefix],
     )?;
 
-    let fade_in = i64::try_from(config.fade.duration).context("Fade duration too large")?;
-    let fade_out = i64::try_from(config.fade.duration).context("Fade duration too large")?;
+    let fade_secs = i64::try_from(config.fade.duration).context("Fade duration too large")?;
     let volume = config.playback.default_volume;
     let mute = if config.playback.default_mute { 1 } else { 0 };
 
@@ -1078,6 +1136,14 @@ fn publish_schedule_entries(
                 .context("Invalid planner timestamp")?
                 .with_timezone(&timezone);
             let planner_key = format!("{date_text}:{}:{:04}", block.slot_id, index);
+            let (fade_in, fade_out) = if keep_full_tracks {
+                (
+                    if track.fade_in { fade_secs } else { 0 },
+                    if track.fade_out { fade_secs } else { 0 },
+                )
+            } else {
+                (fade_secs, fade_secs)
+            };
             transaction.execute(
                 "INSERT INTO schedule_entries
                     (file, at_unix_ms, at_rfc3339, fade_in_secs, fade_out_secs, volume, mute, planner_key)
@@ -1132,6 +1198,212 @@ fn source_is_active(source: &str, musiketan_active: bool) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn plan_day(
+    plan: &PlannerPlan,
+    library: &Library,
+    conn: &Connection,
+    timezone: Tz,
+    date: NaiveDate,
+    now_ms: i64,
+    repeat_days: u64,
+    musiketan_active: bool,
+    day_start_overrun_ms: i64,
+) -> Result<PlannedDay> {
+    if plan.keep_full_tracks {
+        plan_day_continuous(
+            plan,
+            library,
+            conn,
+            timezone,
+            date,
+            now_ms,
+            repeat_days,
+            musiketan_active,
+            day_start_overrun_ms,
+        )
+    } else {
+        plan_day_fixed(
+            plan,
+            library,
+            conn,
+            timezone,
+            date,
+            now_ms,
+            repeat_days,
+            musiketan_active,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_day_continuous(
+    plan: &PlannerPlan,
+    library: &Library,
+    conn: &Connection,
+    timezone: Tz,
+    date: NaiveDate,
+    now_ms: i64,
+    repeat_days: u64,
+    musiketan_active: bool,
+    day_start_overrun_ms: i64,
+) -> Result<PlannedDay> {
+    let now_date = Utc
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .context("Invalid current planner timestamp")?
+        .with_timezone(&timezone)
+        .date_naive();
+    if date < now_date {
+        bail!("Cannot generate a planner day in the past: {date}");
+    }
+
+    let (slots, ignore_repeat_days) = plan.slots_on_date(date)?;
+    let excluded = if ignore_repeat_days {
+        HashSet::new()
+    } else {
+        load_recent_paths(conn, date, repeat_days)?
+    };
+    let mut used_day = HashSet::new();
+    let seed = (date.num_days_from_ce() as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .rotate_left(17);
+    let mut rng = Rng::new(seed);
+    let mut blocks = Vec::new();
+
+    let source_active = |source: &str| source_is_active(source, musiketan_active);
+    let mut active_slots = Vec::new();
+    for slot in slots {
+        if slot.applies_to(date, source_active) {
+            active_slots.push((slot.start_minutes()?, slot.end_minutes()?, slot));
+        }
+    }
+    active_slots.sort_by_key(|(start, end, _)| (*start, *end));
+
+    let day_start_ms = local_datetime(timezone, date, 0)?.timestamp_millis();
+    let mut cursor_ms = now_ms.max(day_start_ms.saturating_add(day_start_overrun_ms.max(0)));
+
+    for (index, (slot_start_min, slot_end_min, slot)) in active_slots.iter().enumerate() {
+        let slot_start = local_datetime(timezone, date, *slot_start_min)?.timestamp_millis();
+        let slot_end = local_datetime(timezone, date, *slot_end_min)?.timestamp_millis();
+        if slot_end <= now_ms {
+            continue;
+        }
+        let nominal_start = if slot_start < now_ms { now_ms } else { slot_start };
+        if nominal_start >= slot_end {
+            continue;
+        }
+
+        let previous_end_min = if index == 0 {
+            None
+        } else {
+            Some(active_slots[index - 1].1)
+        };
+        let next_start_min = active_slots.get(index + 1).map(|(start, _, _)| *start);
+        let gap_before = previous_end_min.is_some_and(|previous| previous < *slot_start_min);
+        let gap_after = next_start_min.is_some_and(|next| next > *slot_end_min);
+
+        if gap_before || cursor_ms < nominal_start {
+            cursor_ms = nominal_start;
+        }
+        if cursor_ms >= slot_end {
+            continue;
+        }
+
+        let mut segment_ends = Vec::with_capacity(slot.segments.len());
+        let mut cumulative_share = 0.0f64;
+        for (segment_index, segment) in slot.segments.iter().enumerate() {
+            cumulative_share += segment.share;
+            let segment_end = if segment_index + 1 == slot.segments.len() {
+                slot_end
+            } else {
+                let offset =
+                    ((slot_end - nominal_start) as f64 * cumulative_share).round() as i64;
+                nominal_start
+                    .saturating_add(offset)
+                    .clamp(nominal_start, slot_end)
+            };
+            segment_ends.push(segment_end);
+        }
+
+        let mut pools: Vec<Option<SlotPool>> =
+            (0..slot.segments.len()).map(|_| None).collect();
+        let mut tracks = Vec::new();
+        let mut last_series: Option<String> = None;
+
+        while cursor_ms < slot_end {
+            let segment_index = segment_ends
+                .iter()
+                .position(|segment_end| cursor_ms < *segment_end)
+                .unwrap_or(slot.segments.len() - 1);
+            if pools[segment_index].is_none() {
+                let segment = &slot.segments[segment_index];
+                pools[segment_index] = Some(build_selection_pool(
+                    plan,
+                    library,
+                    &segment.source,
+                    &segment.selection,
+                    &mut rng,
+                )?);
+            }
+            let Some(pool) = pools[segment_index].as_mut() else {
+                continue;
+            };
+            let Some(track_index) =
+                pool.take(library, &used_day, &excluded, last_series.as_deref())
+            else {
+                bail!(
+                    "Not enough tracks to fill planner slot {} on {}",
+                    slot.id,
+                    date
+                );
+            };
+            let track = &library.tracks[track_index];
+            if track.duration_ms <= 0 {
+                continue;
+            }
+            used_day.insert(track_index);
+            last_series = Some(track.series.clone());
+            tracks.push(PlannedTrack {
+                path: track.path.clone(),
+                folder: track.folder.clone(),
+                duration_ms: track.duration_ms,
+                euskera: track.euskera,
+                at_ms: cursor_ms,
+                fade_in: false,
+                fade_out: false,
+            });
+            cursor_ms = cursor_ms
+                .checked_add(track.duration_ms)
+                .context("Planner duration overflow")?;
+        }
+
+        if tracks.is_empty() {
+            continue;
+        }
+        if gap_before {
+            if let Some(first) = tracks.first_mut() {
+                first.fade_in = true;
+            }
+        }
+        if gap_after {
+            if let Some(last) = tracks.last_mut() {
+                last.fade_out = true;
+            }
+        }
+        let block_start_ms = tracks.first().map(|track| track.at_ms).unwrap_or(nominal_start);
+        blocks.push(PlannedBlock {
+            slot_id: slot.id.clone(),
+            slot_name: slot.name.clone(),
+            start_ms: block_start_ms,
+            end_ms: cursor_ms,
+            tracks,
+        });
+    }
+
+    Ok(PlannedDay { date, blocks })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_day_fixed(
     plan: &PlannerPlan,
     library: &Library,
     conn: &Connection,
@@ -1226,6 +1498,8 @@ fn plan_day(
                     duration_ms: track.duration_ms,
                     euskera: track.euskera,
                     at_ms: cursor_ms,
+                    fade_in: false,
+                    fade_out: false,
                 });
                 cursor_ms = cursor_ms
                     .checked_add(track.duration_ms)
@@ -2232,6 +2506,7 @@ mod tests {
             monday_start,
             0,
             false,
+            0
         )
         .unwrap();
         assert!(
@@ -2247,6 +2522,13 @@ mod tests {
             .unwrap();
         assert_eq!(format_time(afternoon.start_ms, timezone), "15:07:00");
         assert_eq!(format_time(afternoon.end_ms, timezone), "17:07:00");
+        assert!(afternoon.tracks.first().unwrap().fade_in);
+        let morning = monday_plan
+            .blocks
+            .iter()
+            .find(|block| block.slot_id == "07-13-grupo02-ratio")
+            .unwrap();
+        assert!(morning.tracks.last().unwrap().fade_out);
 
         let friday = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
         let friday_start = local_datetime(timezone, friday, 0)
@@ -2261,6 +2543,7 @@ mod tests {
             friday_start,
             0,
             false,
+            0
         )
         .unwrap();
         assert!(
@@ -2307,34 +2590,35 @@ mod tests {
             thursday_start,
             0,
             true,
+            0
         )
         .unwrap();
-        let block = thursday_plan
-            .blocks
-            .iter()
-            .find(|block| block.slot_id == "17-20-musiketan")
-            .unwrap();
-        assert_eq!(format_time(block.start_ms, timezone), "17:00:00");
-        assert_eq!(format_time(block.end_ms, timezone), "20:00:00");
-        let first = block.tracks.first().unwrap();
-        assert_eq!(first.path, "/musiketan/70_80_90/MUSIKETAN_01.mp3");
-        assert_eq!(first.at_ms, block.start_ms);
-        let split = local_datetime(timezone, thursday, 19 * 60 + 24)
-            .unwrap()
-            .timestamp_millis();
-        let other = block
-            .tracks
-            .iter()
-            .find(|track| track.at_ms >= split)
-            .unwrap();
-        assert_eq!(other.at_ms, split);
-        assert_ne!(other.path, first.path);
         let sobremesa = thursday_plan
             .blocks
             .iter()
             .find(|block| block.slot_id == "15-17-sobremesa-musiketan")
             .unwrap();
-        assert_eq!(format_time(sobremesa.end_ms, timezone), "17:00:00");
+        assert_eq!(format_time(sobremesa.start_ms, timezone), "15:07:00");
+        let block = thursday_plan
+            .blocks
+            .iter()
+            .find(|block| block.slot_id == "17-20-musiketan")
+            .unwrap();
+        // A long Musiketan track is never cut at the nominal 17:00/20:00 boundary:
+        // the next slot starts when the track actually ends.
+        assert_eq!(block.start_ms, sobremesa.end_ms);
+        assert_eq!(block.tracks.len(), 1);
+        let first = block.tracks.first().unwrap();
+        assert_eq!(first.path, "/musiketan/70_80_90/MUSIKETAN_01.mp3");
+        assert_eq!(first.at_ms, block.start_ms);
+        assert_eq!(block.end_ms, block.start_ms + 14_000_000);
+        let next_block = thursday_plan
+            .blocks
+            .iter()
+            .find(|block| block.slot_id == "20-22-grupo03")
+            .unwrap();
+        assert_eq!(next_block.start_ms, block.end_ms);
+        assert_ne!(next_block.tracks[0].path, first.path);
 
         let friday = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
         let friday_start = local_datetime(timezone, friday, 0)
@@ -2349,6 +2633,7 @@ mod tests {
             friday_start,
             0,
             true,
+            0
         )
         .unwrap();
         assert!(
@@ -2362,7 +2647,62 @@ mod tests {
             .iter()
             .find(|block| block.slot_id == "15-17-sobremesa")
             .unwrap();
-        assert_eq!(format_time(friday_sobremesa.end_ms, timezone), "17:07:00");
+        let friday_sobremesa_nominal = local_datetime(timezone, friday, 15 * 60 + 7)
+            .unwrap()
+            .timestamp_millis();
+        assert!(friday_sobremesa.start_ms >= friday_sobremesa_nominal);
+        assert!(friday_sobremesa.end_ms > friday_sobremesa.start_ms);
+    }
+
+    #[test]
+    fn continuous_day_respects_previous_day_overrun() {
+        let plan = test_plan();
+        let timezone = test_timezone();
+        let library = test_library();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (id INTEGER PRIMARY KEY, date TEXT NOT NULL, slot TEXT NOT NULL, path TEXT NOT NULL);",
+        )
+        .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let start = local_datetime(timezone, date, 0)
+            .unwrap()
+            .timestamp_millis();
+        let overrun_ms = 120_000;
+        let day = plan_day(
+            &plan,
+            &library,
+            &conn,
+            timezone,
+            date,
+            start,
+            0,
+            false,
+            overrun_ms,
+        )
+        .unwrap();
+        let first_block = &day.blocks[0];
+        assert_eq!(first_block.start_ms, start + overrun_ms);
+        assert_eq!(first_block.tracks[0].at_ms, start + overrun_ms);
+    }
+
+    #[test]
+    fn keep_full_tracks_can_be_disabled_in_plan() {
+        let mut plan = test_plan();
+        plan.keep_full_tracks = false;
+        let timezone = test_timezone();
+        let library = test_library();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (id INTEGER PRIMARY KEY, date TEXT NOT NULL, slot TEXT NOT NULL, path TEXT NOT NULL);",
+        )
+        .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let start = local_datetime(timezone, date, 0)
+            .unwrap()
+            .timestamp_millis();
+        let day = plan_day(&plan, &library, &conn, timezone, date, start, 0, false, 120_000).unwrap();
+        assert_eq!(day.blocks[0].start_ms, start);
     }
 
     #[test]
@@ -2388,6 +2728,7 @@ mod tests {
             start,
             0,
             false,
+            0
         )
         .unwrap();
         let mut seen = HashSet::new();
@@ -2407,6 +2748,23 @@ mod tests {
                 );
             }
         }
+        let mut all_tracks: Vec<&PlannedTrack> = plan
+            .blocks
+            .iter()
+            .flat_map(|block| block.tracks.iter())
+            .collect();
+        all_tracks.sort_by_key(|track| track.at_ms);
+        for pair in all_tracks.windows(2) {
+            assert!(
+                pair[1].at_ms >= pair[0].at_ms + pair[0].duration_ms,
+                "next track overlaps previous track: {} -> {}",
+                pair[0].path,
+                pair[1].path
+            );
+        }
+        assert!(all_tracks
+            .iter()
+            .all(|track| !track.fade_in && !track.fade_out));
         let morning = plan
             .blocks
             .iter()
@@ -2488,7 +2846,8 @@ mod tests {
         let start = local_datetime(timezone, date, 0)
             .unwrap()
             .timestamp_millis();
-        let day = plan_day(&plan, &library, &conn, timezone, date, start, 0, false).unwrap();
+        let day = plan_day(&plan, &library, &conn, timezone, date, start, 0, false,
+            0).unwrap();
         assert_eq!(day.blocks.len(), 1);
         let block = &day.blocks[0];
         assert_eq!(block.slot_id, "custom-hour");
@@ -2536,7 +2895,8 @@ mod tests {
             let start = local_datetime(timezone, date, 0)
                 .unwrap()
                 .timestamp_millis();
-            let day = plan_day(&plan, &library, &conn, timezone, date, start, 0, true).unwrap();
+            let day = plan_day(&plan, &library, &conn, timezone, date, start, 0, true,
+            0).unwrap();
             assert_eq!(day.blocks.len(), 1);
             let block = &day.blocks[0];
             assert_eq!(block.slot_id, "gabonak-24h");
@@ -2615,6 +2975,7 @@ mod tests {
             }],
             language_group: None,
             date_overrides: Vec::new(),
+            keep_full_tracks: true,
         };
         let mut plan_value = serde_json::to_value(&plan).unwrap();
         plan_value

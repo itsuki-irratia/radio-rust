@@ -60,6 +60,15 @@ pub struct PlannerPlan {
     pub language_group: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub date_overrides: Vec<PlannerDateOverride>,
+    /// Keep each selected track complete: tracks may cross slot/segment boundaries
+    /// and the next selection starts only when the current track ends. Fades are
+    /// then reserved for forced schedule cuts (external stream/program boundaries).
+    #[serde(default = "default_keep_full_tracks")]
+    pub keep_full_tracks: bool,
+}
+
+fn default_keep_full_tracks() -> bool {
+    true
 }
 
 impl Default for PlannerPlan {
@@ -69,6 +78,7 @@ impl Default for PlannerPlan {
             slots: default_slots(),
             language_group: default_language_group(),
             date_overrides: default_date_overrides(),
+            keep_full_tracks: default_keep_full_tracks(),
         }
     }
 }

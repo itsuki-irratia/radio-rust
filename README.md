@@ -265,7 +265,11 @@ tiempo del bloque se elige de `planner.musiketan_dir` y el 20 % restante del
 grupo 03), pero pueden sustituirse con un plan personalizado y una zona horaria
 IANA (`planner.timezone`). La selección de carpetas se reparte por rondas
 equilibradas: no hay dos pistas seguidas de la misma carpeta y todas las
-carpetas no vacías tienen presencia regular.
+carpetas no vacías tienen presencia regular. Por defecto
+(`planner.plan.keep_full_tracks: true`), cada canción se emite completa aunque
+cruce un límite nominal de bloque o de día; los fundidos de 5 s solo se usan en
+cortes forzados por horario (conexión de Bizkaia, programas fijos insertados en
+la cola, etc.).
 
 El plan por defecto incluye una excepción de fechas del **24/12/2026 00:00 al
 06/01/2027 23:59** (Europe/Madrid): emite solo la carpeta `GABONAK` en un

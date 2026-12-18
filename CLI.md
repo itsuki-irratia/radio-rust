@@ -261,6 +261,15 @@ Plan fields:
   (`YYYY-MM-DD`, inclusive), `ignore_repeat_days` (boolean), and `slots` using
   the same slot schema. Overrides replace the normal grid on matching dates.
   The built-in default plan has the Gabonak override described below.
+- `keep_full_tracks` (boolean, default `true`): keeps every selected song
+  complete. A track may cross a nominal slot/segment boundary; the next
+  selection starts when the current track ends, and the schedule carries the
+  actual track end across slots and days. In this mode planner entries use
+  `fade_in_secs=0`/`fade_out_secs=0`; the configured fade is applied only on
+  forced schedule boundaries (external stream gaps such as Bizkaia at 13:00,
+  first music after the stream at 15:07, and manually inserted fixed-time
+  programmes). Set `false` only to restore the old fixed-boundary cutting
+  behaviour.
 - A plan file produced by `planner plan show` also includes `timezone`; that
   value is imported unless `--timezone` overrides it.
 
