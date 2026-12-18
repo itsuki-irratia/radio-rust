@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::planner_plan::validate_planner_plan;
 use crate::types::{
     AppConfig, DEFAULT_CONFIG_DIR_NAME, DEFAULT_CONFIG_FILE_NAME, DEFAULT_PROGRAMS_DB_FILE_NAME,
     DEFAULT_SCHEDULE_DB_FILE_NAME, DEFAULT_SERVICE_SOCKET_FILE_NAME,
@@ -99,6 +100,8 @@ pub fn load_app_config(config_path: &Path) -> Result<AppConfig> {
 
     if needs_save {
         save_app_config(config_path, &config)?;
+    } else {
+        validate_app_config(&config)?;
     }
 
     Ok(config)
@@ -294,11 +297,23 @@ fn validate_app_config(config: &AppConfig) -> Result<()> {
         bail!("Invalid MCP port 0. Use a port between 1 and 65535");
     }
     if config.planner.horizon_days == 0 || config.planner.horizon_days > 14 {
-        bail!("Invalid planner horizon_days {}. Use a value between 1 and 14", config.planner.horizon_days);
+        bail!(
+            "Invalid planner horizon_days {}. Use a value between 1 and 14",
+            config.planner.horizon_days
+        );
     }
     if config.planner.repeat_days > 365 {
-        bail!("Invalid planner repeat_days {}. Use a value between 0 and 365", config.planner.repeat_days);
+        bail!(
+            "Invalid planner repeat_days {}. Use a value between 0 and 365",
+            config.planner.repeat_days
+        );
     }
+    config
+        .planner
+        .timezone_value()
+        .context("Invalid planner timezone configuration")?;
+    validate_planner_plan(&config.planner.effective_plan())
+        .context("Invalid planner plan configuration")?;
     for token in &config.mcp.tokens {
         if token.id.trim().is_empty() || token.name.trim().is_empty() || token.created_at.is_empty()
         {

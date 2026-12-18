@@ -15,9 +15,9 @@ service with CLI controls for play, stop, mute, volume, and skip.
 - Fade the running service volume in or out from its current volume.
 - Start late scheduled local audio from the calculated playback position.
 - Use Linux-style cron expressions for recurring programming.
-- Plan and publish a continuous 24 h music schedule for Itsuki Irratia with
-  automatic horizon refill, track-duration indexing, escaletas and M3U8/XSPF
-  playlists.
+- Plan and publish a continuous 24 h music schedule with automatic horizon
+  refill, track-duration indexing, escaletas and M3U8/XSPF playlists, with
+  configurable folder groups, timetable, ratios, and timezone.
 - Play a configurable Greenwich time signal at minute 00 of each hour.
 - Capture the radio output device and publish it to an Icecast server.
 - Control a running service through a Unix socket.
@@ -258,15 +258,18 @@ This project is licensed under the GNU General Public License version 3.0 only. 
 
 El planner de `radio-rust` mantiene la programación musical 24 h y el schedule
 de emisión. Índice y configuración se guardan en `~/.config/radio-rust`; el
-detalle de comandos está en `CLI.md`. De lunes a jueves, de 17:00 a 20:00, el
-80 % del tiempo del bloque se elige de `planner.musiketan_dir` (MUSIKETAN) y el
-20 % restante del grupo 03; el resto de franjas mantiene la parrilla habitual.
-La selección de carpetas se reparte por rondas equilibradas: no hay dos pistas
-seguidas de la misma carpeta y todas las carpetas no vacías tienen presencia
-regular.
+detalle de comandos y del esquema de `planner.plan` está en `CLI.md`. La
+parrilla y los grupos de carpetas por defecto reproducen la programación
+habitual de Itsuki Irratia (de lunes a jueves, de 17:00 a 20:00, el 80 % del
+tiempo del bloque se elige de `planner.musiketan_dir` y el 20 % restante del
+grupo 03), pero pueden sustituirse con un plan personalizado y una zona horaria
+IANA (`planner.timezone`). La selección de carpetas se reparte por rondas
+equilibradas: no hay dos pistas seguidas de la misma carpeta y todas las
+carpetas no vacías tienen presencia regular.
 
-Del **24/12/2026 00:00 al 06/01/2027 23:59** (Europe/Madrid) el planner emite
-solo la carpeta `GABONAK` en un bloque `gabonak-24h` (sin exclusión de
-repetición entre días; el 07/01 vuelve la parrilla normal). El **26/12/2026 a
-las 18:00** hay una excepción manual: `21- IÑAKIGAZ BERBETAN - PEDRO LASPIUR
-SAN PEDRO.mp3`, seguida de GABONAK hasta retomar la lista normal.
+El plan por defecto incluye una excepción de fechas del **24/12/2026 00:00 al
+06/01/2027 23:59** (Europe/Madrid): emite solo la carpeta `GABONAK` en un
+bloque `gabonak-24h` (sin exclusión de repetición entre días; el 07/01 vuelve
+la parrilla normal). El **26/12/2026 a las 18:00** hay una excepción manual:
+`21- IÑAKIGAZ BERBETAN - PEDRO LASPIUR SAN PEDRO.mp3`, seguida de GABONAK
+hasta retomar la lista normal.

@@ -1,6 +1,10 @@
+use anyhow::Context;
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
+
+use crate::planner_plan::PlannerPlan;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] =
     &["mp3", "aac", "flac", "ogg", "opus", "wav", "m4a", "xspf"];
@@ -17,6 +21,7 @@ pub const DEFAULT_FADE_OUT_SECS: u64 = 5;
 pub const DEFAULT_MCP_PORT: u16 = 3333;
 pub const DEFAULT_PLANNER_HORIZON_DAYS: u64 = 2;
 pub const DEFAULT_PLANNER_REPEAT_DAYS: u64 = 7;
+pub const DEFAULT_PLANNER_TIMEZONE: &str = "Europe/Madrid";
 
 /// Playback values shared by scheduled and recurring entries.
 #[derive(Debug, Clone, Copy)]
@@ -194,6 +199,22 @@ pub struct PlannerConfig {
     pub horizon_days: u64,
     #[serde(default = "default_planner_repeat_days")]
     pub repeat_days: u64,
+    #[serde(default = "default_planner_timezone")]
+    pub timezone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlannerPlan>,
+}
+
+impl PlannerConfig {
+    pub fn effective_plan(&self) -> PlannerPlan {
+        self.plan.clone().unwrap_or_default()
+    }
+
+    pub fn timezone_value(&self) -> anyhow::Result<Tz> {
+        self.timezone
+            .parse::<Tz>()
+            .with_context(|| format!("Invalid planner timezone {}", self.timezone))
+    }
 }
 
 impl Default for PlannerConfig {
@@ -205,6 +226,8 @@ impl Default for PlannerConfig {
             lists_dir: None,
             horizon_days: DEFAULT_PLANNER_HORIZON_DAYS,
             repeat_days: DEFAULT_PLANNER_REPEAT_DAYS,
+            timezone: DEFAULT_PLANNER_TIMEZONE.to_string(),
+            plan: None,
         }
     }
 }
@@ -454,6 +477,10 @@ pub fn default_planner_repeat_days() -> u64 {
     DEFAULT_PLANNER_REPEAT_DAYS
 }
 
+pub fn default_planner_timezone() -> String {
+    DEFAULT_PLANNER_TIMEZONE.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,6 +522,22 @@ mod tests {
         assert!(raw.contains("\"default_volume\": 1.0"));
         assert!(!raw.contains("default_fade_in_secs"));
         assert!(!raw.contains("default_fade_out_secs"));
+    }
+
+    #[test]
+    fn planner_config_defaults_preserve_builtin_plan_and_timezone() {
+        let raw = r#"{
+            "planner": {
+                "enabled": false,
+                "horizon_days": 3
+            }
+        }"#;
+
+        let config: AppConfig = serde_json::from_str(raw).expect("legacy planner config parses");
+        assert_eq!(config.planner.timezone, DEFAULT_PLANNER_TIMEZONE);
+        assert!(config.planner.plan.is_none());
+        assert_eq!(config.planner.effective_plan(), PlannerPlan::default());
+        assert_eq!(config.planner.horizon_days, 3);
     }
 
     #[test]

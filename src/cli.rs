@@ -155,6 +155,18 @@ pub enum PlannerCommands {
         #[arg(long)]
         repeat_days: Option<u64>,
         #[arg(long)]
+        timezone: Option<String>,
+        #[arg(long)]
+        plan_file: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Plan {
+        #[command(subcommand)]
+        command: PlannerPlanCommands,
+    },
+    Validate {
+        #[arg(long)]
         config: Option<PathBuf>,
     },
     Enable {
@@ -196,6 +208,14 @@ pub enum PlannerCommands {
         config: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PlannerPlanCommands {
+    Show {
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 

@@ -4,6 +4,7 @@ mod cron;
 mod icecast;
 mod mcp;
 mod planner;
+mod planner_plan;
 mod playback;
 mod programs;
 mod schedule;
@@ -17,8 +18,8 @@ use anyhow::{Result, bail};
 use clap::Parser;
 
 use crate::cli::{
-    Cli, Commands, CronCommands, IcecastCommands, McpCommands, McpTokenCommands,
-    PlannerCommands, ProgramExceptionCommands, ProgramsCommands, ScheduleCommands,
+    Cli, Commands, CronCommands, IcecastCommands, McpCommands, McpTokenCommands, PlannerCommands,
+    PlannerPlanCommands, ProgramExceptionCommands, ProgramsCommands, ScheduleCommands,
     ServiceCommands, SpecialProgramCommands, StreamsCommands, TimeSignalCommands,
 };
 use crate::config::{
@@ -35,14 +36,14 @@ use crate::mcp::{
     run_mcp_configure, run_mcp_disable, run_mcp_enable, run_mcp_server, run_mcp_status,
     run_mcp_token_create, run_mcp_token_list, run_mcp_token_revoke,
 };
+use crate::planner::{
+    run_planner_configure, run_planner_generate, run_planner_plan_show, run_planner_scan,
+    run_planner_set_enabled, run_planner_status, run_planner_sync, run_planner_validate,
+};
 use crate::programs::{
     ProgramMetadata, run_exception_list, run_exception_remove, run_exception_set, run_program_add,
     run_program_export, run_program_list, run_program_remove, run_program_update, run_special_add,
     run_special_list, run_special_remove,
-};
-use crate::planner::{
-    run_planner_configure, run_planner_generate, run_planner_scan, run_planner_set_enabled,
-    run_planner_status, run_planner_sync,
 };
 use crate::schedule::{
     run_scan, run_schedule_add, run_schedule_list, run_schedule_run, validate_volume,
@@ -358,6 +359,8 @@ fn run_planner_command(command: PlannerCommands) -> Result<()> {
             lists_dir,
             horizon_days,
             repeat_days,
+            timezone,
+            plan_file,
             config,
         } => run_planner_configure(
             &resolve_config_path(config)?,
@@ -366,7 +369,15 @@ fn run_planner_command(command: PlannerCommands) -> Result<()> {
             lists_dir,
             horizon_days,
             repeat_days,
+            timezone.as_deref(),
+            plan_file,
         ),
+        PlannerCommands::Plan { command } => match command {
+            PlannerPlanCommands::Show { config } => {
+                run_planner_plan_show(&resolve_config_path(config)?)
+            }
+        },
+        PlannerCommands::Validate { config } => run_planner_validate(&resolve_config_path(config)?),
         PlannerCommands::Enable { config } => {
             run_planner_set_enabled(&resolve_config_path(config)?, true)
         }
@@ -384,15 +395,8 @@ fn run_planner_command(command: PlannerCommands) -> Result<()> {
             config,
             db,
             dry_run,
-        } => run_planner_generate(
-            &resolve_config_path(config)?,
-            db,
-            date.as_deref(),
-            dry_run,
-        ),
-        PlannerCommands::Sync { config, db } => {
-            run_planner_sync(&resolve_config_path(config)?, db)
-        }
+        } => run_planner_generate(&resolve_config_path(config)?, db, date.as_deref(), dry_run),
+        PlannerCommands::Sync { config, db } => run_planner_sync(&resolve_config_path(config)?, db),
     }
 }
 

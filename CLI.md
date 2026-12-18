@@ -191,33 +191,85 @@ scheduled replacement/fade behavior stays the same.
 
 ### Planner
 
-The planner builds a continuous music schedule for Itsuki Irratia in
-Europe/Madrid and keeps the schedule queue populated automatically while
-`service run` is active. It indexes the music folder, measures audio durations,
-writes daily escaletas and M3U8 playlists, and inserts one schedule entry per
-song with fades.
+The planner builds a continuous music schedule and keeps the schedule queue
+populated automatically while `service run` is active. It indexes the music
+folder, measures audio durations, writes daily escaletas and M3U8/XSPF
+playlists, and inserts one schedule entry per song with fades.
 
-Configure the music library and the folder where `LISTEK` escaletas/playlists
-are written (the index is stored in `$HOME/.config/radio-rust/planner.sqlite`):
+Configure the music library, output folder, and planner timezone (the index is
+stored in `$HOME/.config/radio-rust/planner.sqlite`):
 
 ```bash
 cargo run -- planner configure \
   --music-dir "/media/itsuki/KAMARIE/DANA/MUSIKE" \
   --musiketan-dir "/mnt/witsuki/emisiorako-prest/MUSIKE_PROGRAMAK/MUSIKETAN" \
   --lists-dir "/media/itsuki/KAMARIE/DANA/LISTEK" \
-  --horizon-days 2 --repeat-days 7
+  --horizon-days 2 --repeat-days 7 \
+  --timezone Europe/Madrid
 ```
 
+`planner.timezone` accepts an IANA timezone and defaults to
+`Europe/Madrid`. It is used consistently for day boundaries, slot timestamps,
+DST handling, and the escaleta header.
+
 `--musiketan-dir` is optional. When configured, its audio files are indexed
-separately (source `musiketan`) and are not mixed into the normal group pools.
+separately (source `musiketan`) and are not mixed into the normal main source.
 The MP4 files in `MUSIKETAN` are ignored because radio-rust only indexes its
 supported audio extensions.
 
 All group selections rotate folders in balanced rounds instead of drawing the
 whole block from one large folder: consecutive tracks do not come from the same
-folder, and each non-empty folder is represented evenly. This applies to
-Groups 01/02/03, the 40/60 morning ratio, sobremesa, the Group 03 part of the
-Musiketan block and the Musiketan folders themselves.
+folder, and each non-empty folder is represented evenly. This applies to every
+balanced group, ratio selection, priority mix, and the segment pools of a
+multi-segment block.
+
+#### Custom planner plans
+
+The built-in default plan reproduces the station's weekly grid. Folder groups,
+slot timetable, weekday applicability, segment timing, and selection ratios
+can be overridden through the optional `planner.plan` object in
+`radio-rust.json`. `planner plan show` prints the merged effective plan, including a top-level
+`timezone` field, and can be used as a starting template:
+
+```bash
+cargo run -- planner plan show --config /path/to/radio-rust.json > plan.json
+cargo run -- planner configure --plan-file plan.json
+cargo run -- planner configure --timezone UTC
+cargo run -- planner validate
+```
+
+When importing a plan file, its top-level `timezone` is applied unless the
+explicit `--timezone` argument is also given.
+
+Plan fields:
+
+- `folder_groups`: map of group names to arrays of top-level folder names
+  relative to `music_dir` (or `musiketan_dir` for the Musiketan source).
+- `slots`: ordered list of slot definitions. Each has `id`, `name`, `start`,
+  `end`, `days` (`mon`–`sun`), optional `requires_source` or `without_source`
+  (`main` or `musiketan`), and one or more `segments`.
+- Each segment has `share` (segments must total `1.0`), `source`, and a
+  `selection`:
+  - `{"type":"balanced","groups":["group1"]}` or
+    `{"type":"balanced","all_folders":true}`
+  - `{"type":"priority_mix","priority":["..."],"other":["..."],"priority_count":3,"cycle_length":4}`
+  - `{"type":"ratio","primary":["euskera"],"primary_ratio":0.4,"secondary":["group2_other"]}`
+- `language_group`: optional folder group used for the escaleta language label.
+  The built-in default plan uses `euskera`; custom plans can set it or omit it
+  (omitting or setting `null` disables the label).
+- `date_overrides`: optional list of date-range overrides with `from`/`to`
+  (`YYYY-MM-DD`, inclusive), `ignore_repeat_days` (boolean), and `slots` using
+  the same slot schema. Overrides replace the normal grid on matching dates.
+  The built-in default plan has the Gabonak override described below.
+- A plan file produced by `planner plan show` also includes `timezone`; that
+  value is imported unless `--timezone` overrides it.
+
+Plan validation rejects duplicate slot IDs, overlapping active slots, overlapping
+date overrides, invalid times/dates, missing group/source references, invalid
+ratios/shares, and malformed condition fields. `planner validate` checks the
+effective config, and config loads/saves validate the planner plan and timezone.
+Escaleta weekday names and column headings remain Spanish; slot display names
+are configurable.
 
 Scan or refresh the library index. MP3 files use a fast header/Xing duration
 parser; other supported audio formats fall back to `ffprobe`:
@@ -259,9 +311,9 @@ Run the same horizon check manually (the service runs this every 30 seconds):
 cargo run -- planner sync
 ```
 
-Weekly grid generated by the planner:
+Default built-in weekly grid (Europe/Madrid):
 
-| Time (Europe/Madrid) | Content |
+| Time | Content |
 |---|---|
 | 00:00–01:00 | Group 01 calm night |
 | 01:00–07:00 | Group 01, prioritizing BANDAS SONORAS, MUSICA CLASICA and JAZZ |
@@ -275,6 +327,10 @@ Weekly grid generated by the planner:
 | Fri–Sun 17:07–22:00 | Group 03 |
 | 22:00–24:00 | Group 01 calm night |
 
+On Monday–Thursday when `musiketan_dir` is not configured, the default
+without-source slots fill the normal 15:07–17:07 Sobremesa and 17:07–22:00 Group
+03 blocks instead.
+
 In the Musiketan block the split is calculated on the actual block start/end
 (80 % from `MUSIKETAN`, 20 % from Group 03). Tracks from `MUSIKETAN` are
 scheduled first; if a long mix runs past the 80 % boundary, the first Group 03
@@ -287,26 +343,29 @@ escaleta is written as `<lists-dir>/<YYYY-MM-DD>/escaleta.md` with one
 
 ### Especial Gabonak (2026-12-24 00:00 → 2027-01-06 24:00)
 
-The planner has a date-based holiday override for this season:
+The built-in default plan has a configurable date override for this season:
+`date_overrides` with `from: "2026-12-24"`, `to: "2027-01-06"`,
+`ignore_repeat_days: true`, and a single all-day `gabonak-24h` slot selecting
+the `gabonak` folder group (`GABONAK`):
 
 - Every day from **2026-12-24 00:00** through **2027-01-06 23:59:59**
   (Europe/Madrid) is a single `gabonak-24h` block using only the `GABONAK`
   folder from the main music library. On 2027-01-07 the normal grid resumes.
-- Because `GABONAK` has 3.326 tracks / about 112.3 h, the holiday block ignores
-  the cross-day `repeat_days` exclusion (there are no duplicates within the
-  same day). Do not try to fill 14 days with a 7-day exclusion window.
+- Because `GABONAK` has 3.326 tracks / about 112.3 h, the holiday override
+  ignores the cross-day `repeat_days` exclusion (there are no duplicates within
+  the same day). Do not try to fill 14 days with a 7-day exclusion window.
 - One-off exception applied in `schedule.sqlite`: **2026-12-26 18:00:00**,
   `21- IÑAKIGAZ BERBETAN - PEDRO LASPIUR SAN PEDRO.mp3` from
   `PROGRAMAK/3- IÑAKIGAZ BERBETAN` (duration 5.699,4 s, ends 19:34:59.4;
   manual entry `planner_key=NULL`, followed by GABONAK filler at 19:34:59.4
   and the normal GABONAK entry at 19:35:19.456). This manual exception is not
   encoded in `plan_day`; regenerating 2026-12-26 overwrites it.
-- If `musiketan_dir` is configured but unavailable on Monday–Thursday outside
-  the holiday, the planner now logs a warning and falls back to the normal
-  grid without the Musiketan block instead of failing the whole day. On
-  2026-12-21..23 the CIFS host `192.168.1.99` was down, so those days were
-  generated with Group 03 in the 17:00–22:00 range; regenerate them once the
-  MUSIKETAN share is back if the 80 % block is required.
+- If the effective plan uses the `musiketan` source on a date but
+  `musiketan_dir` is unavailable or its index is empty, the planner logs a
+  warning and falls back to that day's without-source slots instead of failing
+  the whole day. On 2026-12-21..23 the CIFS host `192.168.1.99` was down, so
+  those days were generated with Group 03 in the 17:00–22:00 range; regenerate
+  them once the MUSIKETAN share is back if the 80 % block is required.
 
 ### Public programs calendar
 
