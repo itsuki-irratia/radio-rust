@@ -285,6 +285,29 @@ Planner-created schedule entries carry a unique `planner_key`; the daily
 escaleta is written as `<lists-dir>/<YYYY-MM-DD>/escaleta.md` with one
 `<slot>.m3u8` and `<slot>.xspf` playlist per block.
 
+### Especial Gabonak (2026-12-24 00:00 → 2027-01-06 24:00)
+
+The planner has a date-based holiday override for this season:
+
+- Every day from **2026-12-24 00:00** through **2027-01-06 23:59:59**
+  (Europe/Madrid) is a single `gabonak-24h` block using only the `GABONAK`
+  folder from the main music library. On 2027-01-07 the normal grid resumes.
+- Because `GABONAK` has 3.326 tracks / about 112.3 h, the holiday block ignores
+  the cross-day `repeat_days` exclusion (there are no duplicates within the
+  same day). Do not try to fill 14 days with a 7-day exclusion window.
+- One-off exception applied in `schedule.sqlite`: **2026-12-26 18:00:00**,
+  `21- IÑAKIGAZ BERBETAN - PEDRO LASPIUR SAN PEDRO.mp3` from
+  `PROGRAMAK/3- IÑAKIGAZ BERBETAN` (duration 5.699,4 s, ends 19:34:59.4;
+  manual entry `planner_key=NULL`, followed by GABONAK filler at 19:34:59.4
+  and the normal GABONAK entry at 19:35:19.456). This manual exception is not
+  encoded in `plan_day`; regenerating 2026-12-26 overwrites it.
+- If `musiketan_dir` is configured but unavailable on Monday–Thursday outside
+  the holiday, the planner now logs a warning and falls back to the normal
+  grid without the Musiketan block instead of failing the whole day. On
+  2026-12-21..23 the CIFS host `192.168.1.99` was down, so those days were
+  generated with Group 03 in the 17:00–22:00 range; regenerate them once the
+  MUSIKETAN share is back if the 80 % block is required.
+
 ### Public programs calendar
 
 Recurring program listings are stored in a separate `programs.sqlite` database;

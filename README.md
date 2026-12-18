@@ -264,3 +264,9 @@ detalle de comandos está en `CLI.md`. De lunes a jueves, de 17:00 a 20:00, el
 La selección de carpetas se reparte por rondas equilibradas: no hay dos pistas
 seguidas de la misma carpeta y todas las carpetas no vacías tienen presencia
 regular.
+
+Del **24/12/2026 00:00 al 06/01/2027 23:59** (Europe/Madrid) el planner emite
+solo la carpeta `GABONAK` en un bloque `gabonak-24h` (sin exclusión de
+repetición entre días; el 07/01 vuelve la parrilla normal). El **26/12/2026 a
+las 18:00** hay una excepción manual: `21- IÑAKIGAZ BERBETAN - PEDRO LASPIUR
+SAN PEDRO.mp3`, seguida de GABONAK hasta retomar la lista normal.

@@ -109,6 +109,26 @@ const MUSIKETAN_RATIO: f64 = 0.8;
 const MUSIKETAN_START_MIN: u32 = 17 * 60;
 const MUSIKETAN_END_MIN: u32 = 20 * 60;
 
+const GABONAK_FOLDER: &str = "GABONAK";
+const GABONAK_HOLIDAY_START: (i32, u32, u32) = (2026, 12, 24);
+const GABONAK_HOLIDAY_END: (i32, u32, u32) = (2027, 1, 6);
+
+fn is_gabonak_holiday(date: NaiveDate) -> bool {
+    let start = NaiveDate::from_ymd_opt(
+        GABONAK_HOLIDAY_START.0,
+        GABONAK_HOLIDAY_START.1,
+        GABONAK_HOLIDAY_START.2,
+    )
+    .expect("valid GABONAK holiday start");
+    let end = NaiveDate::from_ymd_opt(
+        GABONAK_HOLIDAY_END.0,
+        GABONAK_HOLIDAY_END.1,
+        GABONAK_HOLIDAY_END.2,
+    )
+    .expect("valid GABONAK holiday end");
+    date >= start && date <= end
+}
+
 #[derive(Debug, Clone, Copy)]
 enum SlotKind {
     Group1Calm,
@@ -118,6 +138,7 @@ enum SlotKind {
     Sobremesa,
     Musiketan,
     Group3,
+    Gabonak,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -130,6 +151,15 @@ struct SlotDef {
 }
 
 fn slots_for_day(date: NaiveDate, musiketan_active: bool) -> Vec<SlotDef> {
+    if is_gabonak_holiday(date) {
+        return vec![SlotDef {
+            id: "gabonak-24h",
+            name: "Especial Gabonak",
+            start_min: 0,
+            end_min: 1440,
+            kind: SlotKind::Gabonak,
+        }];
+    }
     let musiketan_day = musiketan_active
         && matches!(
             date.weekday(),
@@ -553,6 +583,14 @@ fn build_slot_pool(kind: SlotKind, library: &Library, rng: &mut Rng) -> SlotPool
         SlotKind::Group3 => {
             SlotPool::Balanced(BalancedPool::new(library, GROUP3_FOLDERS, rng))
         }
+        SlotKind::Gabonak => SlotPool::Single(TrackPool::new(
+            library
+                .folders
+                .get(GABONAK_FOLDER)
+                .cloned()
+                .unwrap_or_default(),
+            rng,
+        )),
     }
 }
 
@@ -818,7 +856,7 @@ pub fn run_planner_generate(
     if dry_run {
         let conn = open_planner_db(&planner_db)?;
         let library = load_library(&conn)?;
-        let musiketan_active = validate_musiketan(&config, &library)?;
+        let musiketan_active = validate_musiketan(&config, &library, date)?;
         let day = plan_day(
             &library,
             &conn,
@@ -962,7 +1000,7 @@ fn generate_date(
     if library.tracks.is_empty() {
         bail!("Planner library index is empty; run `radio-rust planner scan`");
     }
-    let musiketan_active = validate_musiketan(config, &library)?;
+    let musiketan_active = validate_musiketan(config, &library, date)?;
 
     let date_text = date.format("%Y-%m-%d").to_string();
     if !dry_run {
@@ -1184,7 +1222,11 @@ fn plan_day(
         bail!("Cannot generate a planner day in the past: {date}");
     }
 
-    let excluded = load_recent_paths(conn, date, repeat_days)?;
+    let excluded = if is_gabonak_holiday(date) {
+        HashSet::new()
+    } else {
+        load_recent_paths(conn, date, repeat_days)?
+    };
     let mut used_day = HashSet::new();
     let seed = (date.num_days_from_ce() as u64)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -1605,15 +1647,30 @@ fn source_stats(conn: &Connection, source: &str) -> Result<(i64, i64)> {
     Ok((count, total))
 }
 
-fn validate_musiketan(config: &AppConfig, library: &Library) -> Result<bool> {
+fn validate_musiketan(config: &AppConfig, library: &Library, date: NaiveDate) -> Result<bool> {
+    if is_gabonak_holiday(date) {
+        return Ok(false);
+    }
+    if !matches!(
+        date.weekday(),
+        Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu
+    ) {
+        return Ok(false);
+    }
     let Some(dir) = config.planner.musiketan_dir.as_deref() else {
         return Ok(false);
     };
     if !Path::new(dir).is_dir() {
-        bail!("Planner MUSIKETAN directory is unavailable: {dir}");
+        eprintln!(
+            "Planner MUSIKETAN directory unavailable ({dir}); generating this day without Musiketan block"
+        );
+        return Ok(false);
     }
     if library.musiketan.is_empty() {
-        bail!("Planner MUSIKETAN library index is empty; run `radio-rust planner scan`");
+        eprintln!(
+            "Planner MUSIKETAN library index is empty; generating this day without Musiketan block"
+        );
+        return Ok(false);
     }
     Ok(true)
 }
@@ -2287,6 +2344,28 @@ mod tests {
         let euskera = morning.tracks.iter().filter(|track| track.euskera).count();
         let total = morning.tracks.len();
         assert_eq!(euskera, ((total as f64) * 0.4).round() as usize);
+    }
+
+    #[test]
+    fn gabonak_holiday_uses_gabonak_folder_all_day() {
+        let dec_23 = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let dec_24 = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let jan_6 = NaiveDate::from_ymd_opt(2027, 1, 6).unwrap();
+        let jan_7 = NaiveDate::from_ymd_opt(2027, 1, 7).unwrap();
+        assert!(!is_gabonak_holiday(dec_23));
+        assert!(is_gabonak_holiday(dec_24));
+        assert!(is_gabonak_holiday(jan_6));
+        assert!(!is_gabonak_holiday(jan_7));
+
+        let holiday_slots = slots_for_day(dec_24, true);
+        assert_eq!(holiday_slots.len(), 1);
+        assert_eq!(holiday_slots[0].id, "gabonak-24h");
+        assert_eq!(holiday_slots[0].start_min, 0);
+        assert_eq!(holiday_slots[0].end_min, 1440);
+
+        let normal_slots = slots_for_day(jan_7, true);
+        assert!(normal_slots.iter().any(|slot| slot.id == "17-20-musiketan"));
+        assert!(!normal_slots.iter().any(|slot| slot.id == "gabonak-24h"));
     }
 
     #[test]
