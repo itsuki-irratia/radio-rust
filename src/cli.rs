@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::types::{DEFAULT_FADE_IN_SECS, DEFAULT_FADE_OUT_SECS, DEFAULT_MCP_PORT};
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Radio FM starter CLI + GUI")]
+#[command(author, version, about = "Minimal timeline audio player and radio service")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -21,27 +21,6 @@ pub enum Commands {
         #[command(subcommand)]
         command: ScheduleCommands,
     },
-    Programs {
-        #[command(subcommand)]
-        command: ProgramsCommands,
-    },
-    Streams {
-        #[command(subcommand)]
-        command: StreamsCommands,
-    },
-    #[command(name = "time-signal", aliases = ["greenwich", "greenwitch"])]
-    TimeSignal {
-        #[command(subcommand)]
-        command: TimeSignalCommands,
-    },
-    Cron {
-        #[command(subcommand)]
-        command: CronCommands,
-    },
-    Planner {
-        #[command(subcommand)]
-        command: PlannerCommands,
-    },
     Icecast {
         #[command(subcommand)]
         command: IcecastCommands,
@@ -57,72 +36,38 @@ pub enum Commands {
 }
 
 #[derive(Subcommand, Debug)]
-pub enum StreamsCommands {
+pub enum ScheduleCommands {
+    /// Add a local file (or XSPF) or an HTTP/HTTPS stream at an exact timestamp.
     Add {
-        slug: String,
-        name: String,
-        url: String,
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    List {
-        #[arg(long)]
-        config: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum TimeSignalCommands {
-    SetAudio {
         source: String,
         #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    Enable {
+        at: String,
+        /// Entry kind: `file` or `stream`. Inferred from the source when omitted.
         #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    Disable {
+        kind: Option<String>,
+        /// Start this file at its exact scheduled time, interrupting current audio.
+        #[arg(long, default_value_t = false)]
+        hard: bool,
+        /// Play this local file on top of current audio without replacing it.
+        #[arg(long, default_value_t = false)]
+        overlay: bool,
         #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    DisableDuringStreams {
+        fade_in_ms: Option<u64>,
         #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    EnableDuringStreams {
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    Streams {
-        enabled: String,
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    Status {
-        #[arg(long)]
-        config: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum CronCommands {
-    Add {
-        file: PathBuf,
-        #[arg(long)]
-        expr: String,
+        fade_out_ms: Option<u64>,
+        /// Legacy alias for --fade-in-ms, in seconds.
         #[arg(long)]
         fade_in: Option<u64>,
+        /// Legacy alias for --fade-out-ms, in seconds.
         #[arg(long)]
         fade_out: Option<u64>,
         #[arg(long)]
         volume: Option<f64>,
         #[arg(long, default_value_t = false)]
         mute: bool,
+        /// Optional idempotency key stored with the timeline entry.
+        #[arg(long)]
+        key: Option<String>,
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
@@ -133,89 +78,46 @@ pub enum CronCommands {
         db: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        day: Option<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
     },
     Remove {
         id: u64,
         #[arg(long)]
         db: Option<PathBuf>,
     },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum PlannerCommands {
-    Configure {
+    /// Remove timeline entries in the half-open range [from, to).
+    Clear {
         #[arg(long)]
-        music_dir: Option<PathBuf>,
+        from: String,
         #[arg(long)]
-        musiketan_dir: Option<PathBuf>,
-        #[arg(long)]
-        lists_dir: Option<PathBuf>,
-        #[arg(long)]
-        horizon_days: Option<u64>,
-        #[arg(long)]
-        repeat_days: Option<u64>,
-        #[arg(long)]
-        timezone: Option<String>,
-        #[arg(long)]
-        plan_file: Option<PathBuf>,
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    Plan {
-        #[command(subcommand)]
-        command: PlannerPlanCommands,
-    },
-    Validate {
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    Enable {
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    Disable {
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    Status {
-        #[arg(long)]
-        config: Option<PathBuf>,
+        to: String,
         #[arg(long)]
         db: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
     },
-    Scan {
+    /// Append a JSON timeline file (`{"entries":[...]}` or an array).
+    Import {
         #[arg(long)]
-        config: Option<PathBuf>,
+        file: PathBuf,
         #[arg(long)]
         db: Option<PathBuf>,
-        #[arg(long, default_value_t = false)]
-        force: bool,
     },
-    Generate {
+    /// Atomically replace all entries in [from, to) with a timeline file.
+    Replace {
         #[arg(long)]
-        date: Option<String>,
+        from: String,
         #[arg(long)]
-        config: Option<PathBuf>,
+        to: String,
         #[arg(long)]
-        db: Option<PathBuf>,
+        file: PathBuf,
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-    },
-    Sync {
-        #[arg(long)]
-        config: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum PlannerPlanCommands {
-    Show {
-        #[arg(long)]
-        config: Option<PathBuf>,
     },
 }
 
@@ -336,188 +238,6 @@ pub enum McpTokenCommands {
         id: String,
         #[arg(long)]
         config: Option<PathBuf>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ScheduleCommands {
-    Add {
-        file: PathBuf,
-        #[arg(long)]
-        at: String,
-        #[arg(long)]
-        fade_in: Option<u64>,
-        #[arg(long)]
-        fade_out: Option<u64>,
-        #[arg(long)]
-        volume: Option<f64>,
-        #[arg(long, default_value_t = false)]
-        mute: bool,
-        #[arg(long)]
-        db: Option<PathBuf>,
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    List {
-        #[arg(long)]
-        db: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-        #[arg(long)]
-        day: Option<String>,
-        #[arg(long)]
-        from: Option<String>,
-        #[arg(long)]
-        to: Option<String>,
-    },
-    Run {
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ProgramsCommands {
-    Add {
-        slug: String,
-        name: String,
-        #[arg(long)]
-        days: String,
-        #[arg(long)]
-        start: String,
-        #[arg(long)]
-        end: String,
-        #[arg(long)]
-        description: Option<String>,
-        #[arg(long)]
-        platform: Option<String>,
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-    Update {
-        slug: String,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        days: Option<String>,
-        #[arg(long)]
-        start: Option<String>,
-        #[arg(long)]
-        end: Option<String>,
-        #[arg(long)]
-        description: Option<String>,
-        #[arg(long)]
-        platform: Option<String>,
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        enabled: Option<bool>,
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-    List {
-        #[arg(long)]
-        json: bool,
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-    Remove {
-        slug: String,
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-    Exception {
-        #[command(subcommand)]
-        command: ProgramExceptionCommands,
-    },
-    Special {
-        #[command(subcommand)]
-        command: SpecialProgramCommands,
-    },
-    Export {
-        #[arg(long)]
-        from_month: String,
-        #[arg(long)]
-        to_month: String,
-        #[arg(long)]
-        output_dir: PathBuf,
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ProgramExceptionCommands {
-    Set {
-        slug: String,
-        #[arg(long)]
-        date: String,
-        #[arg(long, default_value_t = false)]
-        cancel: bool,
-        #[arg(long)]
-        start: Option<String>,
-        #[arg(long)]
-        end: Option<String>,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-    List {
-        #[arg(long)]
-        from: Option<String>,
-        #[arg(long)]
-        to: Option<String>,
-        #[arg(long)]
-        json: bool,
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-    Remove {
-        slug: String,
-        date: String,
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum SpecialProgramCommands {
-    Add {
-        slug: String,
-        name: String,
-        #[arg(long)]
-        date: String,
-        #[arg(long)]
-        start: String,
-        #[arg(long)]
-        end: String,
-        #[arg(long)]
-        description: Option<String>,
-        #[arg(long)]
-        platform: Option<String>,
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-    List {
-        #[arg(long)]
-        from: Option<String>,
-        #[arg(long)]
-        to: Option<String>,
-        #[arg(long)]
-        json: bool,
-        #[arg(long)]
-        db: Option<PathBuf>,
-    },
-    Remove {
-        slug: String,
-        date: String,
-        #[arg(long)]
-        db: Option<PathBuf>,
     },
 }
 

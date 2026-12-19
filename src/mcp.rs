@@ -105,11 +105,16 @@ pub fn run_mcp_server(config_path: &Path, port_override: Option<u16>) -> Result<
         match stream {
             Ok(mut stream) => {
                 let active_connections = Arc::clone(&active_connections);
-                if active_connections
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                        (count < MAX_CONCURRENT_CONNECTIONS).then_some(count + 1)
-                    })
-                    .is_err()
+                let current_connections = active_connections.load(Ordering::Acquire);
+                if current_connections >= MAX_CONCURRENT_CONNECTIONS
+                    || active_connections
+                        .compare_exchange(
+                            current_connections,
+                            current_connections + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
                 {
                     let _ = write_http_response(&mut stream, 503, "Service Unavailable", None);
                     continue;
@@ -500,7 +505,7 @@ fn handle_json_rpc_request(
 fn mcp_tools(scope: McpTokenScope) -> Vec<Value> {
     vec![json!({
         "name": "radio_fm_command",
-        "description": format!("Run a radio-fm CLI command with a {}-scoped token. Pass its arguments exactly as they would follow `radio-fm`, for example [\"schedule\", \"list\"] or [\"service\", \"set-volume\", \"0.5\"]. Long-running server and playback commands are not available through this request/response tool.", scope.as_str()),
+        "description": format!("Run a radio-fm CLI command with a {}-scoped token. Pass its arguments exactly as they would follow `radio-fm`, for example [\"schedule\", \"list\"] or [\"service\", \"set-volume\", \"0.5\"]. Timeline operations support `schedule add`, `schedule import`, `schedule replace`, `schedule clear` and `schedule remove` for local files and HTTP/HTTPS streams. Long-running server and playback commands are not available through this request/response tool.", scope.as_str()),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -661,9 +666,6 @@ fn add_server_config_argument(
     let accepts_config = matches!(
         (command, subcommand),
         (Some("schedule"), Some("add"))
-            | (Some("cron"), Some("add"))
-            | (Some("streams"), _)
-            | (Some("time-signal"), _)
             | (
                 Some("icecast"),
                 Some(
@@ -717,23 +719,11 @@ fn scope_allows_command(scope: McpTokenScope, arguments: &[String]) -> bool {
         McpTokenScope::Admin => true,
         McpTokenScope::Control => matches!(
             command,
-            Some("schedule")
-                | Some("programs")
-                | Some("cron")
-                | Some("streams")
-                | Some("time-signal")
-                | Some("icecast")
-                | Some("service")
+            Some("schedule") | Some("icecast") | Some("service")
         ),
         McpTokenScope::Read => matches!(
             (command, subcommand, nested_subcommand),
             (Some("schedule"), Some("list"), _)
-                | (Some("programs"), Some("list"), _)
-                | (Some("programs"), Some("exception"), Some("list"))
-                | (Some("programs"), Some("special"), Some("list"))
-                | (Some("cron"), Some("list"), _)
-                | (Some("streams"), Some("list"), _)
-                | (Some("time-signal"), Some("status"), _)
                 | (Some("icecast"), Some("status"), _)
                 | (Some("service"), Some("status"), _)
                 | (Some("mcp"), Some("status"), _)
@@ -751,7 +741,6 @@ fn is_long_running_command(arguments: &[String]) -> bool {
             | (Some("icecast"), Some("start"))
             | (Some("icecast"), Some("stream"))
             | (Some("mcp"), Some("run"))
-            | (Some("schedule"), Some("run"))
     )
 }
 
@@ -812,7 +801,6 @@ mod tests {
             "stream".into()
         ]));
         assert!(is_long_running_command(&["mcp".into(), "run".into()]));
-        assert!(is_long_running_command(&["schedule".into(), "run".into()]));
         assert!(!is_long_running_command(&["mcp".into(), "status".into()]));
         assert!(!is_long_running_command(&[
             "schedule".into(),
@@ -900,19 +888,19 @@ mod tests {
         ));
         assert!(scope_allows_command(
             McpTokenScope::Control,
-            &["programs".into(), "exception".into(), "set".into()]
+            &["schedule".into(), "import".into()]
         ));
         assert!(scope_allows_command(
             McpTokenScope::Control,
-            &["programs".into(), "export".into()]
+            &["schedule".into(), "replace".into()]
         ));
         assert!(scope_allows_command(
-            McpTokenScope::Read,
-            &["programs".into(), "special".into(), "list".into()]
+            McpTokenScope::Control,
+            &["schedule".into(), "clear".into()]
         ));
         assert!(!scope_allows_command(
             McpTokenScope::Read,
-            &["programs".into(), "exception".into(), "set".into()]
+            &["schedule".into(), "replace".into()]
         ));
         assert!(!scope_allows_command(
             McpTokenScope::Control,
@@ -954,19 +942,36 @@ mod tests {
     #[test]
     fn config_aware_mcp_commands_use_the_server_config() {
         let arguments = add_server_config_argument(
-            vec!["streams".into(), "list".into()],
+            vec![
+                "schedule".into(),
+                "add".into(),
+                "https://example.invalid/live.ogg".into(),
+                "--at".into(),
+                "2026-01-01T00:00:00Z".into(),
+            ],
             Path::new("/tmp/server.json"),
         )
         .expect("arguments are accepted");
         assert_eq!(
             arguments,
-            ["streams", "list", "--config", "/tmp/server.json"]
+            [
+                "schedule",
+                "add",
+                "https://example.invalid/live.ogg",
+                "--at",
+                "2026-01-01T00:00:00Z",
+                "--config",
+                "/tmp/server.json",
+            ]
         );
         assert!(
             add_server_config_argument(
                 vec![
-                    "streams".into(),
-                    "list".into(),
+                    "schedule".into(),
+                    "add".into(),
+                    "https://example.invalid/live.ogg".into(),
+                    "--at".into(),
+                    "2026-01-01T00:00:00Z".into(),
                     "--config".into(),
                     "other.json".into()
                 ],

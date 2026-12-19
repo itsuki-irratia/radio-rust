@@ -1,32 +1,23 @@
 mod cli;
 mod config;
-mod cron;
 mod icecast;
 mod mcp;
-mod planner;
-mod planner_plan;
 mod playback;
-mod programs;
 mod schedule;
 mod service;
-mod streams;
-mod time_signal;
 mod time_utils;
 mod types;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use crate::cli::{
-    Cli, Commands, CronCommands, IcecastCommands, McpCommands, McpTokenCommands, PlannerCommands,
-    PlannerPlanCommands, ProgramExceptionCommands, ProgramsCommands, ScheduleCommands,
-    ServiceCommands, SpecialProgramCommands, StreamsCommands, TimeSignalCommands,
+    Cli, Commands, IcecastCommands, McpCommands, McpTokenCommands, ScheduleCommands,
+    ServiceCommands,
 };
 use crate::config::{
-    load_app_config, resolve_config_path, resolve_db_path, resolve_programs_db_path,
-    resolve_service_socket_path,
+    load_app_config, resolve_config_path, resolve_db_path, resolve_service_socket_path,
 };
-use crate::cron::{run_cron_add, run_cron_list, run_cron_remove};
 use crate::icecast::{
     IcecastConfigure, run_icecast_configure, run_icecast_devices, run_icecast_disable,
     run_icecast_enable, run_icecast_set_device, run_icecast_start, run_icecast_status,
@@ -36,178 +27,89 @@ use crate::mcp::{
     run_mcp_configure, run_mcp_disable, run_mcp_enable, run_mcp_server, run_mcp_status,
     run_mcp_token_create, run_mcp_token_list, run_mcp_token_revoke,
 };
-use crate::planner::{
-    run_planner_configure, run_planner_generate, run_planner_plan_show, run_planner_scan,
-    run_planner_set_enabled, run_planner_status, run_planner_sync, run_planner_validate,
-};
-use crate::programs::{
-    ProgramMetadata, run_exception_list, run_exception_remove, run_exception_set, run_program_add,
-    run_program_export, run_program_list, run_program_remove, run_program_update, run_special_add,
-    run_special_list, run_special_remove,
-};
 use crate::schedule::{
-    run_scan, run_schedule_add, run_schedule_list, run_schedule_run, validate_volume,
+    run_scan, run_schedule_add, run_schedule_clear, run_schedule_import, run_schedule_list,
+    run_schedule_remove, run_schedule_replace, validate_volume,
 };
 use crate::service::{run_service, send_service_command};
-use crate::streams::{run_streams_add, run_streams_list};
-use crate::time_signal::{
-    run_time_signal_disable, run_time_signal_disable_during_streams, run_time_signal_enable,
-    run_time_signal_enable_during_streams, run_time_signal_set_audio, run_time_signal_set_streams,
-    run_time_signal_status,
-};
-use crate::types::{AppConfig, PlaybackOptions};
+use crate::types::{AppConfig, EntryKind, PlaybackOptions};
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Scan { folder, json } => run_scan(&folder, json),
         Commands::Schedule { command } => run_schedule_command(command),
-        Commands::Programs { command } => run_programs_command(command),
-        Commands::Streams { command } => run_streams_command(command),
-        Commands::TimeSignal { command } => run_time_signal_command(command),
-        Commands::Cron { command } => run_cron_command(command),
-        Commands::Planner { command } => run_planner_command(command),
         Commands::Icecast { command } => run_icecast_command(command),
         Commands::Mcp { command } => run_mcp_command(command),
         Commands::Service { command } => run_service_command(command),
     }
 }
 
-fn run_programs_command(command: ProgramsCommands) -> Result<()> {
+fn run_schedule_command(command: ScheduleCommands) -> Result<()> {
     match command {
-        ProgramsCommands::Add {
-            slug,
-            name,
-            days,
-            start,
-            end,
-            description,
-            platform,
-            url,
+        ScheduleCommands::Add {
+            source,
+            at,
+            kind,
+            hard,
+            overlay,
+            fade_in_ms,
+            fade_out_ms,
+            fade_in,
+            fade_out,
+            volume,
+            mute,
+            key,
             db,
-        } => run_program_add(
-            &resolve_programs_db_path(db)?,
-            &slug,
-            &name,
-            &days,
-            &start,
-            &end,
-            ProgramMetadata {
-                description: description.as_deref(),
-                platform: platform.as_deref(),
-                url: url.as_deref(),
-            },
-        ),
-        ProgramsCommands::Update {
-            slug,
-            name,
-            days,
-            start,
-            end,
-            description,
-            platform,
-            url,
-            enabled,
-            db,
-        } => run_program_update(
-            &resolve_programs_db_path(db)?,
-            &slug,
-            name.as_deref(),
-            days.as_deref(),
-            start.as_deref(),
-            end.as_deref(),
-            description.as_deref(),
-            platform.as_deref(),
-            url.as_deref(),
-            enabled,
-        ),
-        ProgramsCommands::List { json, db } => {
-            run_program_list(&resolve_programs_db_path(db)?, json)
+            config,
+        } => {
+            let db = resolve_db_path(db)?;
+            let playback = resolve_playback_options(
+                config,
+                fade_in_ms,
+                fade_out_ms,
+                fade_in,
+                fade_out,
+                volume,
+                mute,
+            )?;
+            let kind = match kind {
+                Some(value) => Some(EntryKind::parse(&value).with_context(|| {
+                    format!("Invalid entry kind {value}. Use file or stream")
+                })?),
+                None => None,
+            };
+            run_schedule_add(&db, &source, &at, kind, hard, overlay, key, playback)
         }
-        ProgramsCommands::Remove { slug, db } => {
-            run_program_remove(&resolve_programs_db_path(db)?, &slug)
-        }
-        ProgramsCommands::Exception { command } => run_program_exception_command(command),
-        ProgramsCommands::Special { command } => run_special_program_command(command),
-        ProgramsCommands::Export {
-            from_month,
-            to_month,
-            output_dir,
+        ScheduleCommands::List {
             db,
-        } => run_program_export(
-            &resolve_programs_db_path(db)?,
-            &from_month,
-            &to_month,
-            &output_dir,
-        ),
-    }
-}
-
-fn run_program_exception_command(command: ProgramExceptionCommands) -> Result<()> {
-    match command {
-        ProgramExceptionCommands::Set {
-            slug,
-            date,
-            cancel,
-            start,
-            end,
-            name,
-            db,
-        } => run_exception_set(
-            &resolve_programs_db_path(db)?,
-            &slug,
-            &date,
-            cancel,
-            start.as_deref(),
-            end.as_deref(),
-            name.as_deref(),
-        ),
-        ProgramExceptionCommands::List { from, to, json, db } => run_exception_list(
-            &resolve_programs_db_path(db)?,
+            json,
+            day,
+            from,
+            to,
+        } => run_schedule_list(
+            &resolve_db_path(db)?,
+            json,
+            day.as_deref(),
             from.as_deref(),
             to.as_deref(),
-            json,
         ),
-        ProgramExceptionCommands::Remove { slug, date, db } => {
-            run_exception_remove(&resolve_programs_db_path(db)?, &slug, &date)
+        ScheduleCommands::Remove { id, db } => {
+            run_schedule_remove(&resolve_db_path(db)?, id)
         }
-    }
-}
-
-fn run_special_program_command(command: SpecialProgramCommands) -> Result<()> {
-    match command {
-        SpecialProgramCommands::Add {
-            slug,
-            name,
-            date,
-            start,
-            end,
-            description,
-            platform,
-            url,
+        ScheduleCommands::Clear { from, to, db } => {
+            run_schedule_clear(&resolve_db_path(db)?, &from, &to)
+        }
+        ScheduleCommands::Import { file, db } => {
+            run_schedule_import(&resolve_db_path(db)?, &file)
+        }
+        ScheduleCommands::Replace {
+            from,
+            to,
+            file,
+            dry_run,
             db,
-        } => run_special_add(
-            &resolve_programs_db_path(db)?,
-            &slug,
-            &name,
-            &date,
-            &start,
-            &end,
-            ProgramMetadata {
-                description: description.as_deref(),
-                platform: platform.as_deref(),
-                url: url.as_deref(),
-            },
-        ),
-        SpecialProgramCommands::List { from, to, json, db } => run_special_list(
-            &resolve_programs_db_path(db)?,
-            from.as_deref(),
-            to.as_deref(),
-            json,
-        ),
-        SpecialProgramCommands::Remove { slug, date, db } => {
-            run_special_remove(&resolve_programs_db_path(db)?, &slug, &date)
-        }
+        } => run_schedule_replace(&resolve_db_path(db)?, &from, &to, &file, dry_run),
     }
 }
 
@@ -246,157 +148,11 @@ fn run_mcp_token_command(command: McpTokenCommands) -> Result<()> {
     }
 }
 
-fn run_schedule_command(command: ScheduleCommands) -> Result<()> {
-    match command {
-        ScheduleCommands::Add {
-            file,
-            at,
-            fade_in,
-            fade_out,
-            volume,
-            mute,
-            db,
-            config,
-        } => {
-            let db = resolve_db_path(db)?;
-            let playback = resolve_playback_options(config, fade_in, fade_out, volume, mute)?;
-            run_schedule_add(&db, &file, &at, playback)
-        }
-        ScheduleCommands::List {
-            db,
-            json,
-            day,
-            from,
-            to,
-        } => run_schedule_list(
-            &resolve_db_path(db)?,
-            json,
-            day.as_deref(),
-            from.as_deref(),
-            to.as_deref(),
-        ),
-        ScheduleCommands::Run { db } => run_schedule_run(&resolve_db_path(db)?),
-    }
-}
-
-fn run_streams_command(command: StreamsCommands) -> Result<()> {
-    match command {
-        StreamsCommands::Add {
-            slug,
-            name,
-            url,
-            config,
-        } => run_streams_add(&resolve_config_path(config)?, &slug, &name, &url),
-        StreamsCommands::List { config, json } => {
-            run_streams_list(&resolve_config_path(config)?, json)
-        }
-    }
-}
-
-fn run_time_signal_command(command: TimeSignalCommands) -> Result<()> {
-    match command {
-        TimeSignalCommands::SetAudio { source, config } => {
-            run_time_signal_set_audio(&resolve_config_path(config)?, &source)
-        }
-        TimeSignalCommands::Enable { config } => {
-            run_time_signal_enable(&resolve_config_path(config)?)
-        }
-        TimeSignalCommands::Disable { config } => {
-            run_time_signal_disable(&resolve_config_path(config)?)
-        }
-        TimeSignalCommands::DisableDuringStreams { config } => {
-            run_time_signal_disable_during_streams(&resolve_config_path(config)?)
-        }
-        TimeSignalCommands::EnableDuringStreams { config } => {
-            run_time_signal_enable_during_streams(&resolve_config_path(config)?)
-        }
-        TimeSignalCommands::Streams { enabled, config } => {
-            let enabled = parse_bool_arg(&enabled)?;
-            run_time_signal_set_streams(&resolve_config_path(config)?, enabled)?;
-            println!("Greenwich time signal streams set to {enabled}");
-            Ok(())
-        }
-        TimeSignalCommands::Status { config, json } => {
-            run_time_signal_status(&resolve_config_path(config)?, json)
-        }
-    }
-}
-
 fn parse_bool_arg(value: &str) -> Result<bool> {
     match value {
         "true" | "on" | "yes" | "1" => Ok(true),
         "false" | "off" | "no" | "0" => Ok(false),
         _ => bail!("Use true or false"),
-    }
-}
-
-fn run_cron_command(command: CronCommands) -> Result<()> {
-    match command {
-        CronCommands::Add {
-            file,
-            expr,
-            fade_in,
-            fade_out,
-            volume,
-            mute,
-            db,
-            config,
-        } => {
-            let db = resolve_db_path(db)?;
-            let playback = resolve_playback_options(config, fade_in, fade_out, volume, mute)?;
-            run_cron_add(&db, &file, &expr, playback)
-        }
-        CronCommands::List { db, json } => run_cron_list(&resolve_db_path(db)?, json),
-        CronCommands::Remove { id, db } => run_cron_remove(&resolve_db_path(db)?, id),
-    }
-}
-
-fn run_planner_command(command: PlannerCommands) -> Result<()> {
-    match command {
-        PlannerCommands::Configure {
-            music_dir,
-            musiketan_dir,
-            lists_dir,
-            horizon_days,
-            repeat_days,
-            timezone,
-            plan_file,
-            config,
-        } => run_planner_configure(
-            &resolve_config_path(config)?,
-            music_dir,
-            musiketan_dir,
-            lists_dir,
-            horizon_days,
-            repeat_days,
-            timezone.as_deref(),
-            plan_file,
-        ),
-        PlannerCommands::Plan { command } => match command {
-            PlannerPlanCommands::Show { config } => {
-                run_planner_plan_show(&resolve_config_path(config)?)
-            }
-        },
-        PlannerCommands::Validate { config } => run_planner_validate(&resolve_config_path(config)?),
-        PlannerCommands::Enable { config } => {
-            run_planner_set_enabled(&resolve_config_path(config)?, true)
-        }
-        PlannerCommands::Disable { config } => {
-            run_planner_set_enabled(&resolve_config_path(config)?, false)
-        }
-        PlannerCommands::Status { config, db, json } => {
-            run_planner_status(&resolve_config_path(config)?, db, json)
-        }
-        PlannerCommands::Scan { config, db, force } => {
-            run_planner_scan(&resolve_config_path(config)?, db, force)
-        }
-        PlannerCommands::Generate {
-            date,
-            config,
-            db,
-            dry_run,
-        } => run_planner_generate(&resolve_config_path(config)?, db, date.as_deref(), dry_run),
-        PlannerCommands::Sync { config, db } => run_planner_sync(&resolve_config_path(config)?, db),
     }
 }
 
@@ -462,30 +218,61 @@ fn run_service_command(command: ServiceCommands) -> Result<()> {
 
 fn resolve_playback_options(
     config_path: Option<std::path::PathBuf>,
-    fade_in: Option<u64>,
-    fade_out: Option<u64>,
+    fade_in_ms: Option<u64>,
+    fade_out_ms: Option<u64>,
+    fade_in_secs: Option<u64>,
+    fade_out_secs: Option<u64>,
     volume: Option<f64>,
     mute: bool,
 ) -> Result<PlaybackOptions> {
     let config = load_app_config(&resolve_config_path(config_path)?)?;
-    Ok(playback_options_from_config(
-        &config, fade_in, fade_out, volume, mute,
-    ))
+    resolve_playback_options_from_config(
+        &config,
+        fade_in_ms,
+        fade_out_ms,
+        fade_in_secs,
+        fade_out_secs,
+        volume,
+        mute,
+    )
 }
 
-fn playback_options_from_config(
+fn resolve_playback_options_from_config(
     config: &AppConfig,
-    fade_in: Option<u64>,
-    fade_out: Option<u64>,
+    fade_in_ms: Option<u64>,
+    fade_out_ms: Option<u64>,
+    fade_in_secs: Option<u64>,
+    fade_out_secs: Option<u64>,
     volume: Option<f64>,
     mute: bool,
-) -> PlaybackOptions {
-    PlaybackOptions {
-        fade_in_secs: fade_in.unwrap_or(config.fade.duration),
-        fade_out_secs: fade_out.unwrap_or(config.fade.duration),
+) -> Result<PlaybackOptions> {
+    let default_ms = config
+        .fade
+        .duration
+        .checked_mul(1000)
+        .context("Configured fade duration is too large")?;
+    let fade_in_ms = match (fade_in_ms, fade_in_secs) {
+        (Some(_), Some(_)) => bail!("Use either --fade-in-ms or --fade-in, not both"),
+        (Some(value), None) => value,
+        (None, Some(seconds)) => seconds
+            .checked_mul(1000)
+            .context("--fade-in value is too large")?,
+        (None, None) => default_ms,
+    };
+    let fade_out_ms = match (fade_out_ms, fade_out_secs) {
+        (Some(_), Some(_)) => bail!("Use either --fade-out-ms or --fade-out, not both"),
+        (Some(value), None) => value,
+        (None, Some(seconds)) => seconds
+            .checked_mul(1000)
+            .context("--fade-out value is too large")?,
+        (None, None) => default_ms,
+    };
+    Ok(PlaybackOptions {
+        fade_in_ms,
+        fade_out_ms,
         volume: volume.unwrap_or(config.playback.default_volume),
         mute: mute || config.playback.default_mute,
-    }
+    })
 }
 
 fn run_service_control_command(command: ServiceCommands) -> Result<()> {
@@ -512,32 +299,59 @@ fn run_service_control_command(command: ServiceCommands) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::playback_options_from_config;
+    use super::resolve_playback_options_from_config;
     use crate::types::AppConfig;
 
     #[test]
-    fn playback_options_use_config_defaults() {
+    fn playback_options_use_config_defaults_in_milliseconds() {
         let mut config = AppConfig::default();
-        config.fade.duration = 9;
+        config.fade.duration = 2;
         config.playback.default_volume = 0.4;
         config.playback.default_mute = true;
 
-        let options = playback_options_from_config(&config, None, None, None, false);
+        let options = resolve_playback_options_from_config(
+            &config, None, None, None, None, None, false,
+        )
+        .expect("resolve options");
 
-        assert_eq!(options.fade_in_secs, 9);
-        assert_eq!(options.fade_out_secs, 9);
+        assert_eq!(options.fade_in_ms, 2000);
+        assert_eq!(options.fade_out_ms, 2000);
         assert_eq!(options.volume, 0.4);
         assert!(options.mute);
     }
 
     #[test]
-    fn playback_options_allow_explicit_values() {
-        let options =
-            playback_options_from_config(&AppConfig::default(), Some(1), Some(2), Some(0.3), true);
+    fn playback_options_allow_explicit_millisecond_values() {
+        let options = resolve_playback_options_from_config(
+            &AppConfig::default(),
+            Some(150),
+            Some(250),
+            None,
+            None,
+            Some(0.3),
+            true,
+        )
+        .expect("resolve options");
 
-        assert_eq!(options.fade_in_secs, 1);
-        assert_eq!(options.fade_out_secs, 2);
+        assert_eq!(options.fade_in_ms, 150);
+        assert_eq!(options.fade_out_ms, 250);
         assert_eq!(options.volume, 0.3);
         assert!(options.mute);
+    }
+
+    #[test]
+    fn playback_options_reject_conflicting_fade_units() {
+        assert!(
+            resolve_playback_options_from_config(
+                &AppConfig::default(),
+                Some(200),
+                None,
+                Some(2),
+                None,
+                None,
+                false,
+            )
+            .is_err()
+        );
     }
 }

@@ -1,33 +1,26 @@
-use anyhow::Context;
-use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
-
-use crate::planner_plan::PlannerPlan;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] =
     &["mp3", "aac", "flac", "ogg", "opus", "wav", "m4a", "xspf"];
 pub const DEFAULT_CONFIG_DIR_NAME: &str = "radio-rust";
 pub const DEFAULT_CONFIG_FILE_NAME: &str = "radio-rust.json";
 pub const DEFAULT_SCHEDULE_DB_FILE_NAME: &str = "schedule.sqlite";
-pub const DEFAULT_PROGRAMS_DB_FILE_NAME: &str = "programs.sqlite";
-pub const FADE_TICK_MS: u64 = 200;
+pub const FADE_TICK_MS: u64 = 20;
 pub const DEFAULT_SERVICE_SOCKET_FILE_NAME: &str = "radio-fm.sock";
-pub const SERVICE_TICK_MS: u64 = 250;
+pub const SERVICE_TICK_MS: u64 = 50;
 pub const DEFAULT_VOLUME: f64 = 1.0;
 pub const DEFAULT_FADE_IN_SECS: u64 = 5;
 pub const DEFAULT_FADE_OUT_SECS: u64 = 5;
 pub const DEFAULT_MCP_PORT: u16 = 3333;
-pub const DEFAULT_PLANNER_HORIZON_DAYS: u64 = 2;
-pub const DEFAULT_PLANNER_REPEAT_DAYS: u64 = 7;
-pub const DEFAULT_PLANNER_TIMEZONE: &str = "Europe/Madrid";
 
-/// Playback values shared by scheduled and recurring entries.
+/// Playback values shared by timeline entries and recurring legacy entries.
 #[derive(Debug, Clone, Copy)]
 pub struct PlaybackOptions {
-    pub fade_in_secs: u64,
-    pub fade_out_secs: u64,
+    pub fade_in_ms: u64,
+    pub fade_out_ms: u64,
     pub volume: f64,
     pub mute: bool,
 }
@@ -38,102 +31,69 @@ pub struct ScanResult {
     pub files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    #[default]
+    File,
+    Stream,
+}
+
+impl EntryKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "file" | "local" => Some(Self::File),
+            "stream" | "url" | "remote" => Some(Self::Stream),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Stream => "stream",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleEntry {
     pub id: u64,
-    pub file: String,
+    #[serde(rename = "source", alias = "file")]
+    pub source: String,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
-    pub fade_in_secs: u64,
-    pub fade_out_secs: u64,
+    #[serde(default)]
+    pub kind: EntryKind,
+    /// Start at the exact `at` time, interrupting current audio with a fade.
+    /// Streams are always exact; files are normal sequential timeline items
+    /// unless the skill explicitly marks them as exact/hard events.
+    #[serde(default)]
+    pub hard: bool,
+    /// Play this local file on top of the current audio at `at` without
+    /// stopping or replacing the main timeline. Used for generic overlays such
+    /// as a station time signal; only local file entries are supported.
+    #[serde(default)]
+    pub overlay: bool,
+    #[serde(default)]
+    pub fade_in_ms: u64,
+    #[serde(default)]
+    pub fade_out_ms: u64,
     #[serde(default = "default_volume")]
     pub volume: f64,
     #[serde(default)]
     pub mute: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub planner_key: Option<String>,
+    #[serde(
+        default,
+        rename = "key",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub entry_key: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ScheduleDb {
     pub entries: Vec<ScheduleEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CronEntry {
-    pub id: u64,
-    pub expression: String,
-    pub file: String,
-    pub fade_in_secs: u64,
-    pub fade_out_secs: u64,
-    #[serde(default = "default_volume")]
-    pub volume: f64,
-    #[serde(default)]
-    pub mute: bool,
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct CronDb {
-    pub entries: Vec<CronEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StreamEntry {
-    pub id: u64,
-    pub slug: String,
-    pub name: String,
-    pub url: String,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct StreamDb {
-    pub entries: Vec<StreamEntry>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TimeSignalConfig {
-    pub enabled: bool,
-    pub source: Option<String>,
-    pub streams: bool,
-}
-
-impl<'de> Deserialize<'de> for TimeSignalConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct TimeSignalConfigInput {
-            #[serde(default)]
-            enabled: bool,
-            #[serde(default)]
-            source: Option<String>,
-            streams: Option<bool>,
-            #[serde(default)]
-            skip_during_streams: Option<bool>,
-        }
-
-        let input = TimeSignalConfigInput::deserialize(deserializer)?;
-        Ok(Self {
-            enabled: input.enabled,
-            source: input.source,
-            streams: input
-                .streams
-                .unwrap_or_else(|| input.skip_during_streams.map(|skip| !skip).unwrap_or(true)),
-        })
-    }
-}
-
-impl Default for TimeSignalConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            source: None,
-            streams: true,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,53 +143,6 @@ pub struct IcecastConfig {
     pub genre: Option<String>,
     #[serde(default)]
     pub public: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlannerConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub music_dir: Option<String>,
-    #[serde(default)]
-    pub musiketan_dir: Option<String>,
-    #[serde(default)]
-    pub lists_dir: Option<String>,
-    #[serde(default = "default_planner_horizon_days")]
-    pub horizon_days: u64,
-    #[serde(default = "default_planner_repeat_days")]
-    pub repeat_days: u64,
-    #[serde(default = "default_planner_timezone")]
-    pub timezone: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<PlannerPlan>,
-}
-
-impl PlannerConfig {
-    pub fn effective_plan(&self) -> PlannerPlan {
-        self.plan.clone().unwrap_or_default()
-    }
-
-    pub fn timezone_value(&self) -> anyhow::Result<Tz> {
-        self.timezone
-            .parse::<Tz>()
-            .with_context(|| format!("Invalid planner timezone {}", self.timezone))
-    }
-}
-
-impl Default for PlannerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            music_dir: None,
-            musiketan_dir: None,
-            lists_dir: None,
-            horizon_days: DEFAULT_PLANNER_HORIZON_DAYS,
-            repeat_days: DEFAULT_PLANNER_REPEAT_DAYS,
-            timezone: DEFAULT_PLANNER_TIMEZONE.to_string(),
-            plan: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +225,9 @@ impl Default for IcecastConfig {
     }
 }
 
+/// The minimal core configuration. Unknown top-level sections from older
+/// releases are preserved verbatim in `extra` but are never interpreted by
+/// the scheduler; station-specific programming belongs to the external skill.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct AppConfig {
     #[serde(default)]
@@ -319,15 +235,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub playback: PlaybackConfig,
     #[serde(default)]
-    pub streams: StreamDb,
-    #[serde(default)]
-    pub time_signal: TimeSignalConfig,
-    #[serde(default)]
     pub icecast: IcecastConfig,
     #[serde(default)]
     pub mcp: McpConfig,
-    #[serde(default)]
-    pub planner: PlannerConfig,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl<'de> Deserialize<'de> for AppConfig {
@@ -342,15 +254,11 @@ impl<'de> Deserialize<'de> for AppConfig {
             #[serde(default)]
             playback: PlaybackConfigInput,
             #[serde(default)]
-            streams: StreamDb,
-            #[serde(default)]
-            time_signal: TimeSignalConfig,
-            #[serde(default)]
             icecast: IcecastConfig,
             #[serde(default)]
             mcp: McpConfig,
-            #[serde(default)]
-            planner: PlannerConfig,
+            #[serde(flatten)]
+            extra: BTreeMap<String, serde_json::Value>,
         }
 
         #[derive(Default, Deserialize)]
@@ -381,11 +289,9 @@ impl<'de> Deserialize<'de> for AppConfig {
                 default_volume: input.playback.default_volume,
                 default_mute: input.playback.default_mute,
             },
-            streams: input.streams,
-            time_signal: input.time_signal,
             icecast: input.icecast,
             mcp: input.mcp,
-            planner: input.planner,
+            extra: input.extra,
         })
     }
 }
@@ -461,24 +367,8 @@ pub fn default_icecast_username() -> String {
     "source".to_string()
 }
 
-pub fn default_enabled() -> bool {
-    true
-}
-
 pub fn default_mcp_port() -> u16 {
     DEFAULT_MCP_PORT
-}
-
-pub fn default_planner_horizon_days() -> u64 {
-    DEFAULT_PLANNER_HORIZON_DAYS
-}
-
-pub fn default_planner_repeat_days() -> u64 {
-    DEFAULT_PLANNER_REPEAT_DAYS
-}
-
-pub fn default_planner_timezone() -> String {
-    DEFAULT_PLANNER_TIMEZONE.to_string()
 }
 
 #[cfg(test)]
@@ -525,19 +415,19 @@ mod tests {
     }
 
     #[test]
-    fn planner_config_defaults_preserve_builtin_plan_and_timezone() {
+    fn unknown_legacy_config_sections_are_preserved() {
         let raw = r#"{
-            "planner": {
-                "enabled": false,
-                "horizon_days": 3
-            }
+            "planner": { "enabled": true, "music_dir": "/legacy" },
+            "streams": { "entries": [{ "slug": "legacy" }] }
         }"#;
 
-        let config: AppConfig = serde_json::from_str(raw).expect("legacy planner config parses");
-        assert_eq!(config.planner.timezone, DEFAULT_PLANNER_TIMEZONE);
-        assert!(config.planner.plan.is_none());
-        assert_eq!(config.planner.effective_plan(), PlannerPlan::default());
-        assert_eq!(config.planner.horizon_days, 3);
+        let config: AppConfig = serde_json::from_str(raw).expect("legacy config parses");
+        assert!(config.extra.contains_key("planner"));
+        assert!(config.extra.contains_key("streams"));
+
+        let saved = serde_json::to_string(&config).expect("config serializes");
+        assert!(saved.contains("\"planner\""));
+        assert!(saved.contains("\"streams\""));
     }
 
     #[test]
@@ -561,5 +451,12 @@ mod tests {
         let token: McpToken = serde_json::from_str(raw).expect("legacy token parses");
 
         assert_eq!(token.scope, McpTokenScope::Admin);
+    }
+
+    #[test]
+    fn entry_kind_parses_only_file_and_stream() {
+        assert_eq!(EntryKind::parse("file"), Some(EntryKind::File));
+        assert_eq!(EntryKind::parse("STREAM"), Some(EntryKind::Stream));
+        assert_eq!(EntryKind::parse("promo"), None);
     }
 }

@@ -36,14 +36,6 @@ pub fn timestamp_millis(at: OffsetDateTime) -> i64 {
         })
 }
 
-pub fn since_duration(from: OffsetDateTime, at: OffsetDateTime) -> std::time::Duration {
-    let elapsed = at - from;
-    if elapsed.is_negative() {
-        std::time::Duration::ZERO
-    } else {
-        elapsed.unsigned_abs()
-    }
-}
 
 fn local_offset_at_unix_timestamp(timestamp: i64) -> Option<UtcOffset> {
     let instant = OffsetDateTime::from_unix_timestamp(timestamp).ok()?;
@@ -93,17 +85,6 @@ pub fn resolve_local_datetime(naive: PlainDateTime, input: &str) -> Result<Offse
     }
 }
 
-pub fn resolve_local_datetime_compatible(naive: PlainDateTime) -> Result<OffsetDateTime> {
-    let candidates = resolve_local_candidates(naive);
-    match candidates.first() {
-        Some(first) => Ok(*first),
-        None => bail!(
-            "Local time {} on {} does not exist because of a timezone transition",
-            naive.time(),
-            naive.date()
-        ),
-    }
-}
 
 pub fn parse_local_datetime(input: &str) -> Result<OffsetDateTime> {
     if let Ok(at) = OffsetDateTime::parse(input, &Rfc3339) {

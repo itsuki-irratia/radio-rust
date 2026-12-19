@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail};
-use rusqlite::{OptionalExtension, params};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::fs;
@@ -9,42 +8,51 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
-use time::SignedDuration;
 
-use crate::cron::sync_cron_schedule;
 use crate::icecast::{poll_icecast_stream, start_icecast_device_stream, stop_icecast_stream};
-use crate::planner::sync_planner_schedule;
 use crate::playback::{
-    PlaybackStart, apply_live_audio_state, build_playbin_from_source, expand_playback_sources,
-    is_remote_media_source, resolve_effective_audio, start_playbin_at_offset,
+    build_playbin_from_source, expand_playback_sources, resolve_effective_audio,
     validate_playback_source,
 };
 use crate::schedule::{
-    count_schedule_entries, load_next_schedule_entry, open_schedule_db, remove_schedule_entry,
-    validate_volume,
+    count_schedule_entries, load_latest_schedule_entry_at_or_before,
+    load_next_schedule_entry, load_next_schedule_entry_excluding, remove_schedule_entry,
+    take_due_overlay_entries, validate_volume,
 };
-use crate::time_signal::{due_time_signal_tick, load_time_signal_config};
-use crate::time_utils::{local_now, since_duration};
+use crate::time_utils::{format_rfc3339, local_now, timestamp_millis};
 use crate::types::{
-    DEFAULT_FADE_IN_SECS, DEFAULT_FADE_OUT_SECS, FADE_TICK_MS, LiveOverrides, LiveVolumeFade,
-    LiveVolumeFadeDirection, LiveVolumeFadeRequest, SERVICE_TICK_MS, ScheduleEntry,
-    ServiceDirective, ServiceState,
+    DEFAULT_FADE_IN_SECS, DEFAULT_FADE_OUT_SECS, EntryKind, FADE_TICK_MS, LiveOverrides,
+    LiveVolumeFade, LiveVolumeFadeDirection, LiveVolumeFadeRequest, SERVICE_TICK_MS,
+    ScheduleEntry, ServiceDirective, ServiceState,
 };
 
 const MAX_SERVICE_COMMAND_BYTES: usize = 1024;
 const SERVICE_SOCKET_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_SERVICE_COMMANDS_PER_TICK: usize = 8;
 const ICECAST_RETRY_DELAY: Duration = Duration::from_secs(5);
-const PLANNER_SYNC_INTERVAL: Duration = Duration::from_secs(30);
+const STALE_ENTRY_GRACE_MS: i64 = 5_000;
+const NEXT_LOOKUP_INTERVAL: Duration = Duration::from_millis(100);
+const QUEUE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const STREAM_RETRY_MIN: Duration = Duration::from_millis(500);
+const STREAM_RETRY_MAX: Duration = Duration::from_secs(10);
+const STREAM_STABLE_AFTER: Duration = Duration::from_secs(5);
+const OVERLAY_LOOKUP_INTERVAL: Duration = Duration::from_millis(100);
+const OVERLAY_STALE_GRACE_MS: i64 = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackOutcome {
+    Completed,
+    Preempted,
+    Skipped,
+    StopAudio,
+    StopService,
+}
 
 pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Result<()> {
     gst::init().context("Failed to initialize GStreamer")?;
     let listener = bind_service_socket(socket_path)?;
     let mut overrides = LiveOverrides::default();
     let mut state = ServiceState::new();
-    let mut last_time_signal_tick: Option<i64> = None;
-    let mut time_signal_overlays = Vec::new();
-    let mut last_planner_sync: Option<Instant> = None;
     let mut icecast_stream = match start_icecast_device_stream(config_path) {
         Ok(stream) => stream,
         Err(error) => {
@@ -53,6 +61,8 @@ pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Re
         }
     };
     let mut icecast_retry_at = Instant::now() + ICECAST_RETRY_DELAY;
+    let mut allow_past_chain = false;
+    let mut overlays = OverlayState::new();
 
     println!(
         "Service running. socket={} schedule_db={} config={}",
@@ -61,7 +71,12 @@ pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Re
         config_path.display()
     );
 
-    loop {
+    'service: loop {
+        if state.audio_enabled {
+            overlays.poll(db_path);
+        } else {
+            overlays.stop_all();
+        }
         poll_icecast_stream(&mut icecast_stream);
         if icecast_stream.is_none() && Instant::now() >= icecast_retry_at {
             match start_icecast_device_stream(config_path) {
@@ -75,114 +90,161 @@ pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Re
             }
             icecast_retry_at = Instant::now() + ICECAST_RETRY_DELAY;
         }
-        if last_planner_sync.is_none_or(|at| at.elapsed() >= PLANNER_SYNC_INTERVAL) {
-            match sync_planner_schedule(db_path, config_path) {
-                Ok(report) if report.did_work() => {
-                    println!(
-                        "Planner generated {} date(s) and {} schedule entries",
-                        report.generated_dates.len(),
-                        report.inserted_entries
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => eprintln!("Planner sync failed: {error:#}"),
-            }
-            last_planner_sync = Some(Instant::now());
-        }
-        sync_cron_schedule(db_path)?;
-        let queued_items = count_schedule_entries(db_path)?;
-        let next_entry = load_next_schedule_entry(db_path)?;
 
-        let directive = process_pending_service_commands(
+        let queued_items = count_schedule_entries(db_path).unwrap_or(0);
+        let directive = match process_pending_service_commands(
             &listener,
             &mut overrides,
             &mut state,
             queued_items,
-        )?;
-        match directive {
-            ServiceDirective::Continue
-            | ServiceDirective::SkipCurrent
-            | ServiceDirective::ReplaceCurrent => {}
-            ServiceDirective::StopAudio => {
-                stop_time_signal_overlays(&mut time_signal_overlays);
+        ) {
+            Ok(directive) => directive,
+            Err(error) => {
+                eprintln!("Ignoring service control error: {error:#}");
+                ServiceDirective::Continue
             }
+        };
+        match directive {
             ServiceDirective::StopService => {
                 println!("Service shutdown requested.");
-                stop_time_signal_overlays(&mut time_signal_overlays);
+                overlays.stop_all();
                 stop_icecast_stream(&mut icecast_stream);
-                break;
+                break 'service;
             }
-        }
-
-        let now = local_now();
-        let next_due = next_entry.filter(|entry| entry.at <= now);
-        if state.audio_enabled {
-            maybe_start_time_signal_overlay(
-                config_path,
-                next_due.as_ref().map(|entry| entry.file.as_str()),
-                &mut last_time_signal_tick,
-                &mut time_signal_overlays,
-            );
-        }
-        poll_time_signal_overlays(&mut time_signal_overlays);
-
-        let Some(entry) = next_due.filter(|_| state.audio_enabled) else {
-            state.now_playing = None;
-            state.now_playing_id = None;
-            thread::sleep(std::time::Duration::from_millis(SERVICE_TICK_MS));
-            continue;
-        };
-
-        state.now_playing = Some(entry.file.clone());
-        state.now_playing_id = Some(entry.id);
-
-        let mut playback_context = ServicePlaybackContext {
-            listener: &listener,
-            overrides: &mut overrides,
-            state: &mut state,
-            db_path,
-            config_path,
-            queued_items,
-            last_time_signal_tick: &mut last_time_signal_tick,
-            time_signal_overlays: &mut time_signal_overlays,
-            icecast_stream: &mut icecast_stream,
-        };
-        let outcome = match play_entry_with_service_control(&entry, &mut playback_context) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                eprintln!(
-                    "Failed to play #{} {}: {error:#}. Removing failed schedule entry and continuing.",
-                    entry.id, entry.file
-                );
-                remove_schedule_entry(db_path, entry.id).with_context(|| {
-                    format!("Failed to remove failed schedule entry #{}", entry.id)
-                })?;
+            ServiceDirective::StopAudio => {
+                overlays.stop_all();
                 state.now_playing = None;
                 state.now_playing_id = None;
+            }
+            _ => {}
+        }
+
+        if !state.audio_enabled {
+            state.now_playing = None;
+            state.now_playing_id = None;
+            allow_past_chain = false;
+            thread::sleep(Duration::from_millis(SERVICE_TICK_MS));
+            continue;
+        }
+
+        let next_entry = match load_next_schedule_entry(db_path) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                state.now_playing = None;
+                state.now_playing_id = None;
+                allow_past_chain = false;
+                thread::sleep(Duration::from_millis(SERVICE_TICK_MS));
+                continue;
+            }
+            Err(error) => {
+                eprintln!("Failed to load next timeline entry: {error:#}");
+                thread::sleep(Duration::from_millis(SERVICE_TICK_MS));
                 continue;
             }
         };
 
+        let now = local_now();
+        if next_entry.at > now {
+            let wait = (next_entry.at - now).unsigned_abs();
+            thread::sleep(wait.min(Duration::from_millis(SERVICE_TICK_MS)));
+            continue;
+        }
+
+        let now_ms = timestamp_millis(now);
+        let past_chain = allow_past_chain;
+        allow_past_chain = false;
+        match should_skip_stale_entry(&next_entry, now_ms, past_chain, db_path) {
+            Ok(true) => {
+                println!(
+                    "Skipping stale timeline entry #{} at {} ({})",
+                    next_entry.id,
+                    format_rfc3339(next_entry.at),
+                    next_entry.source
+                );
+                if let Err(error) = remove_schedule_entry(db_path, next_entry.id) {
+                    eprintln!(
+                        "Failed to remove stale timeline entry #{}: {error:#}",
+                        next_entry.id
+                    );
+                }
+                continue;
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "Failed to check stale timeline entry #{}: {error:#}",
+                next_entry.id
+            ),
+        }
+
+        state.now_playing = Some(next_entry.source.clone());
+        state.now_playing_id = Some(next_entry.id);
+        let mut context = ServicePlaybackContext {
+            listener: &listener,
+            overrides: &mut overrides,
+            state: &mut state,
+            db_path,
+            queued_items,
+            last_queue_refresh: Instant::now(),
+            icecast_stream: &mut icecast_stream,
+            overlays: &mut overlays,
+        };
+        let outcome = play_entry_with_service_control(&next_entry, &mut context);
+
         match outcome {
-            ServiceDirective::Continue
-            | ServiceDirective::SkipCurrent
-            | ServiceDirective::ReplaceCurrent => {
-                remove_schedule_entry(db_path, entry.id)?;
-                if outcome == ServiceDirective::ReplaceCurrent {
-                    println!("Replaced and removed #{}", entry.id);
-                } else {
-                    println!("Completed and removed #{}", entry.id);
+            Ok(PlaybackOutcome::Completed) => {
+                allow_past_chain = true;
+                if let Err(error) = remove_schedule_entry(db_path, next_entry.id) {
+                    eprintln!(
+                        "Failed to remove completed timeline entry #{}: {error:#}",
+                        next_entry.id
+                    );
+                }
+                println!("Completed and removed #{}", next_entry.id);
+            }
+            Ok(PlaybackOutcome::Preempted) => {
+                if let Err(error) = remove_schedule_entry(db_path, next_entry.id) {
+                    eprintln!(
+                        "Failed to remove preempted timeline entry #{}: {error:#}",
+                        next_entry.id
+                    );
+                }
+                println!("Preempted and removed #{}", next_entry.id);
+            }
+            Ok(PlaybackOutcome::Skipped) => {
+                if let Err(error) = remove_schedule_entry(db_path, next_entry.id) {
+                    eprintln!(
+                        "Failed to remove skipped timeline entry #{}: {error:#}",
+                        next_entry.id
+                    );
                 }
             }
-            ServiceDirective::StopService => {
-                println!("Service shutdown requested during playback.");
-                stop_time_signal_overlays(&mut time_signal_overlays);
-                stop_icecast_stream(&mut icecast_stream);
-                break;
+            Ok(PlaybackOutcome::StopAudio) => {
+                if let Err(error) = remove_schedule_entry(db_path, next_entry.id) {
+                    eprintln!(
+                        "Failed to remove stopped timeline entry #{}: {error:#}",
+                        next_entry.id
+                    );
+                }
+                state.audio_enabled = false;
+                println!("Playback stopped for #{}", next_entry.id);
             }
-            ServiceDirective::StopAudio => {
-                stop_time_signal_overlays(&mut time_signal_overlays);
-                println!("Playback stopped for #{}", entry.id);
+            Ok(PlaybackOutcome::StopService) => {
+                println!("Service shutdown requested during playback.");
+                overlays.stop_all();
+                stop_icecast_stream(&mut icecast_stream);
+                break 'service;
+            }
+            Err(error) => {
+                eprintln!(
+                    "Failed to play #{} {}: {error:#}. Removing failed timeline entry and continuing.",
+                    next_entry.id, next_entry.source
+                );
+                if let Err(remove_error) = remove_schedule_entry(db_path, next_entry.id) {
+                    eprintln!(
+                        "Failed to remove failed timeline entry #{}: {remove_error:#}",
+                        next_entry.id
+                    );
+                }
             }
         }
 
@@ -215,6 +277,26 @@ pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Re
     }
 
     Ok(())
+}
+
+fn should_skip_stale_entry(
+    entry: &ScheduleEntry,
+    now_ms: i64,
+    allow_past_chain: bool,
+    db_path: &Path,
+) -> Result<bool> {
+    match entry.kind {
+        EntryKind::Stream => {
+            let latest = load_latest_schedule_entry_at_or_before(db_path, now_ms)?;
+            Ok(latest.is_none_or(|latest| latest.id != entry.id))
+        }
+        EntryKind::File => {
+            if allow_past_chain {
+                return Ok(false);
+            }
+            Ok(timestamp_millis(entry.at) < now_ms.saturating_sub(STALE_ENTRY_GRACE_MS))
+        }
+    }
 }
 
 pub fn send_service_command(socket_path: &Path, command: &str) -> Result<String> {
@@ -356,7 +438,10 @@ fn process_pending_service_commands(
                 aggregate = merge_service_directive(aggregate, directive);
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-            Err(error) => return Err(error).context("Service socket accept failed"),
+            Err(error) => {
+                eprintln!("Service socket accept error: {error:#}");
+                break;
+            }
         }
     }
 
@@ -523,10 +608,21 @@ fn handle_service_command(
                     ServiceDirective::Continue,
                 ));
             };
-            let value: f64 = value_text
-                .parse()
-                .with_context(|| format!("Invalid volume value: {value_text}"))?;
-            validate_volume(value)?;
+            let value: f64 = match value_text.parse() {
+                Ok(value) => value,
+                Err(_) => {
+                    return Ok((
+                        "error: invalid volume value\n".to_string(),
+                        ServiceDirective::Continue,
+                    ));
+                }
+            };
+            if validate_volume(value).is_err() {
+                return Ok((
+                    "error: volume must be between 0.0 and 1.0\n".to_string(),
+                    ServiceDirective::Continue,
+                ));
+            }
             overrides.volume = Some(value);
             overrides.active_fade = None;
             overrides.fade_request = None;
@@ -588,7 +684,10 @@ fn handle_service_command(
                 ServiceDirective::Continue,
             ))
         }
-        "skip" => Ok(("ok: skip requested\n".to_string(), ServiceDirective::SkipCurrent)),
+        "skip" => Ok((
+            "ok: skip requested\n".to_string(),
+            ServiceDirective::SkipCurrent,
+        )),
         "stop" => {
             state.audio_enabled = false;
             overrides.active_fade = None;
@@ -627,206 +726,371 @@ fn parse_live_fade_duration(
     Ok(Duration::from_secs(seconds))
 }
 
+struct ActiveOverlay {
+    id: u64,
+    source: String,
+    volume: f64,
+    mute: bool,
+    fade_in_ms: u64,
+    fade_out_ms: u64,
+    playbin: gst::Element,
+    started_at: Instant,
+}
+
+struct OverlayState {
+    active: Vec<ActiveOverlay>,
+    last_lookup: Option<Instant>,
+}
+
+impl OverlayState {
+    fn new() -> Self {
+        Self {
+            active: Vec::new(),
+            last_lookup: None,
+        }
+    }
+
+    fn poll(&mut self, db_path: &Path) {
+        self.active.retain_mut(poll_active_overlay);
+        if self
+            .last_lookup
+            .is_none_or(|at| at.elapsed() >= OVERLAY_LOOKUP_INTERVAL)
+        {
+            self.last_lookup = Some(Instant::now());
+            let now_ms = timestamp_millis(local_now());
+            match take_due_overlay_entries(db_path, now_ms, OVERLAY_STALE_GRACE_MS) {
+                Ok((entries, skipped_stale)) => {
+                    if skipped_stale > 0 {
+                        eprintln!(
+                            "Skipped {skipped_stale} stale overlay entry(ies) after restart/catch-up"
+                        );
+                    }
+                    for entry in entries {
+                        match start_overlay_pipeline(&entry) {
+                            Ok(overlay) => {
+                                println!(
+                                    "Starting overlay #{} {} on top of current audio",
+                                    entry.id, entry.source
+                                );
+                                self.active.push(overlay);
+                            }
+                            Err(error) => eprintln!(
+                                "Failed to start overlay #{} {}: {error:#}. Main audio continues.",
+                                entry.id, entry.source
+                            ),
+                        }
+                    }
+                }
+                Err(error) => eprintln!("Failed to query overlay entries: {error:#}"),
+            }
+        }
+    }
+
+    fn stop_all(&mut self) {
+        for overlay in self.active.drain(..) {
+            let _ = overlay.playbin.set_state(gst::State::Null);
+        }
+    }
+}
+
+fn start_overlay_pipeline(entry: &ScheduleEntry) -> Result<ActiveOverlay> {
+    validate_volume(entry.volume)?;
+    validate_playback_source(&entry.source)?;
+    let playbin = build_playbin_from_source(&entry.source)?;
+    let (volume, mute) = (entry.volume, entry.mute);
+    playbin.set_property("mute", mute);
+    let initial_gain = if entry.fade_in_ms > 0 && !mute {
+        0.0
+    } else {
+        1.0
+    };
+    playbin.set_property(
+        "volume",
+        if mute {
+            0.0
+        } else {
+            (volume * initial_gain).clamp(0.0, 1.0)
+        },
+    );
+    if let Err(error) = playbin.set_state(gst::State::Playing) {
+        let _ = playbin.set_state(gst::State::Null);
+        return Err(error).context("Failed to set overlay playback state to Playing");
+    }
+    Ok(ActiveOverlay {
+        id: entry.id,
+        source: entry.source.clone(),
+        volume,
+        mute,
+        fade_in_ms: entry.fade_in_ms,
+        fade_out_ms: entry.fade_out_ms,
+        playbin,
+        started_at: Instant::now(),
+    })
+}
+
+fn poll_active_overlay(overlay: &mut ActiveOverlay) -> bool {
+    let Some(bus) = overlay.playbin.bus() else {
+        let _ = overlay.playbin.set_state(gst::State::Null);
+        eprintln!(
+            "Stopping overlay #{} {} because it has no message bus",
+            overlay.id, overlay.source
+        );
+        return false;
+    };
+
+    let mut keep = true;
+    let mut messages = 0;
+    while messages < 8 {
+        let Some(message) = bus.timed_pop(gst::ClockTime::ZERO) else {
+            break;
+        };
+        messages += 1;
+        use gst::MessageView;
+        match message.view() {
+            MessageView::Eos(..) => {
+                let _ = overlay.playbin.set_state(gst::State::Null);
+                println!("Completed overlay #{} {}", overlay.id, overlay.source);
+                keep = false;
+                break;
+            }
+            MessageView::Error(err) => {
+                let src = err
+                    .src()
+                    .map(|s| s.path_string().to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let _ = overlay.playbin.set_state(gst::State::Null);
+                eprintln!(
+                    "Overlay #{} {} error from {src}: {}. Main audio continues.",
+                    overlay.id,
+                    overlay.source,
+                    err.error()
+                );
+                keep = false;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if keep {
+        let mut gain: f64 = 1.0;
+        if overlay.fade_in_ms > 0 {
+            let elapsed_ms = overlay.started_at.elapsed().as_millis() as f64;
+            gain = gain.min((elapsed_ms / overlay.fade_in_ms as f64).min(1.0));
+        }
+        if overlay.fade_out_ms > 0 {
+            if let (Some(duration), Some(position)) = (
+                overlay.playbin.query_duration::<gst::ClockTime>(),
+                overlay.playbin.query_position::<gst::ClockTime>(),
+            ) {
+                let duration_ns = duration.nseconds();
+                let position_ns = position.nseconds();
+                if duration_ns > position_ns {
+                    let remaining_ms = (duration_ns - position_ns) as f64 / 1_000_000.0;
+                    if remaining_ms < overlay.fade_out_ms as f64 {
+                        gain = gain.min((remaining_ms / overlay.fade_out_ms as f64).max(0.0));
+                    }
+                }
+            }
+        }
+        overlay.playbin.set_property("mute", overlay.mute);
+        let target = if overlay.mute {
+            0.0
+        } else {
+            (overlay.volume * gain).clamp(0.0, 1.0)
+        };
+        overlay.playbin.set_property("volume", target);
+    }
+    keep
+}
+
 struct ServicePlaybackContext<'a> {
     listener: &'a UnixListener,
     overrides: &'a mut LiveOverrides,
     state: &'a mut ServiceState,
     db_path: &'a Path,
-    config_path: &'a Path,
     queued_items: usize,
-    last_time_signal_tick: &'a mut Option<i64>,
-    time_signal_overlays: &'a mut Vec<TimeSignalOverlay>,
+    last_queue_refresh: Instant,
     icecast_stream: &'a mut Option<crate::icecast::IcecastStream>,
+    overlays: &'a mut OverlayState,
+}
+
+impl ServicePlaybackContext<'_> {
+    fn poll_runtime(&mut self) {
+        self.overlays.poll(self.db_path);
+        poll_icecast_stream(self.icecast_stream);
+        if self.last_queue_refresh.elapsed() >= QUEUE_REFRESH_INTERVAL {
+            self.queued_items = count_schedule_entries(self.db_path).unwrap_or(self.queued_items);
+            self.last_queue_refresh = Instant::now();
+        }
+    }
+
+    fn process_controls(
+        &mut self,
+        playbin: Option<&gst::Element>,
+        label: &str,
+    ) -> Result<Option<PlaybackOutcome>> {
+        let directive = match process_pending_service_commands(
+            self.listener,
+            self.overrides,
+            self.state,
+            self.queued_items,
+        ) {
+            Ok(directive) => directive,
+            Err(error) => {
+                eprintln!("Ignoring service control error: {error:#}");
+                ServiceDirective::Continue
+            }
+        };
+        match directive {
+            ServiceDirective::Continue | ServiceDirective::ReplaceCurrent => Ok(None),
+            ServiceDirective::SkipCurrent => {
+                if let Some(playbin) = playbin {
+                    let _ = playbin.set_state(gst::State::Null);
+                }
+                self.overlays.stop_all();
+                println!("Skip requested for {}", label);
+                Ok(Some(PlaybackOutcome::Skipped))
+            }
+            ServiceDirective::StopAudio => {
+                if let Some(playbin) = playbin {
+                    let _ = playbin.set_state(gst::State::Null);
+                }
+                self.overlays.stop_all();
+                println!("Stop requested for {}", label);
+                Ok(Some(PlaybackOutcome::StopAudio))
+            }
+            ServiceDirective::StopService => {
+                if let Some(playbin) = playbin {
+                    let _ = playbin.set_state(gst::State::Null);
+                }
+                self.overlays.stop_all();
+                Ok(Some(PlaybackOutcome::StopService))
+            }
+        }
+    }
 }
 
 fn play_entry_with_service_control(
     entry: &ScheduleEntry,
     context: &mut ServicePlaybackContext<'_>,
-) -> Result<ServiceDirective> {
+) -> Result<PlaybackOutcome> {
     validate_volume(entry.volume)?;
-    let start_offset = scheduled_start_offset(entry);
-    let sources = expand_playback_sources(&entry.file)?;
-
-    for (index, source) in sources.iter().enumerate() {
-        context.state.now_playing = Some(source.clone());
-        let outcome = play_source_with_service_control(
-            entry,
-            source,
-            if index == 0 { entry.fade_in_secs } else { 0 },
-            if index + 1 == sources.len() {
-                entry.fade_out_secs
-            } else {
-                0
-            },
-            if index == 0 {
-                start_offset
-            } else {
-                Duration::ZERO
-            },
-            context,
-        )?;
-
-        if outcome != ServiceDirective::Continue {
-            return Ok(outcome);
+    match entry.kind {
+        EntryKind::Stream => play_stream_with_service_control(entry, context),
+        EntryKind::File => {
+            let sources = expand_playback_sources(&entry.source)?;
+            for (index, source) in sources.iter().enumerate() {
+                context.state.now_playing = Some(source.clone());
+                let fade_in_ms = if index == 0 { entry.fade_in_ms } else { 0 };
+                let fade_out_ms = if index + 1 == sources.len() {
+                    entry.fade_out_ms
+                } else {
+                    0
+                };
+                let outcome = play_file_source_with_service_control(
+                    entry,
+                    source,
+                    fade_in_ms,
+                    fade_out_ms,
+                    context,
+                )?;
+                if outcome != PlaybackOutcome::Completed {
+                    return Ok(outcome);
+                }
+            }
+            Ok(PlaybackOutcome::Completed)
         }
     }
-
-    Ok(ServiceDirective::Continue)
 }
 
-fn play_source_with_service_control(
+fn play_file_source_with_service_control(
     entry: &ScheduleEntry,
     source: &str,
-    fade_in_secs: u64,
-    fade_out_secs: u64,
-    start_offset: Duration,
+    fade_in_ms: u64,
+    fade_out_ms: u64,
     context: &mut ServicePlaybackContext<'_>,
-) -> Result<ServiceDirective> {
+) -> Result<PlaybackOutcome> {
     validate_playback_source(source)?;
-
     let playbin = build_playbin_from_source(source)?;
-    apply_live_audio_state(
-        &playbin,
-        fade_in_secs,
-        entry.volume,
-        entry.mute,
-        *context.overrides,
-    );
-
-    if start_playbin_at_offset(&playbin, source, start_offset)? == PlaybackStart::PastEnd {
-        println!(
-            "Skipping #{} because offset {}s is past the end",
-            entry.id,
-            start_offset.as_secs()
-        );
-        return Ok(ServiceDirective::Continue);
-    }
+    set_initial_audio(&playbin, entry, *context.overrides, fade_in_ms);
+    playbin
+        .set_state(gst::State::Playing)
+        .context("Failed to set file playback state to Playing")?;
+    let started_at = Instant::now();
     let label = format!("#{}", entry.id);
     println!(
-        "Playing {} {} (offset {}s, fade-in {}s, fade-out {}s, volume {:.2}, mute {})",
-        label,
-        source,
-        start_offset.as_secs(),
-        fade_in_secs,
-        fade_out_secs,
-        entry.volume,
-        entry.mute
+        "Playing {} file {} (fade-in {}ms, fade-out {}ms, volume {:.2}, mute {})",
+        label, source, fade_in_ms, fade_out_ms, entry.volume, entry.mute
     );
 
     let bus = playbin.bus().context("Pipeline has no message bus")?;
-    let fade_tick = gst::ClockTime::from_mseconds(FADE_TICK_MS);
-    let fade_in_start = Instant::now()
-        .checked_sub(start_offset)
-        .unwrap_or_else(Instant::now);
-    let mut fade_out_start: Option<Instant> = None;
+    let tick = gst::ClockTime::from_mseconds(FADE_TICK_MS);
+    let mut next_lookup_at = Instant::now();
+    let mut next_preempt: Option<ScheduleEntry> = None;
 
     loop {
-        poll_icecast_stream(context.icecast_stream);
-        maybe_start_time_signal_overlay(
-            context.config_path,
-            Some(source),
-            context.last_time_signal_tick,
-            context.time_signal_overlays,
-        );
-        poll_time_signal_overlays(context.time_signal_overlays);
-
-        let directive = process_pending_service_commands(
-            context.listener,
-            context.overrides,
-            context.state,
-            context.queued_items,
-        )?;
-        match directive {
-            ServiceDirective::Continue => {}
-            ServiceDirective::SkipCurrent => {
-                playbin
-                    .set_state(gst::State::Null)
-                    .context("Failed to stop pipeline on skip request")?;
-                stop_time_signal_overlays(context.time_signal_overlays);
-                println!("Skip requested for {}", label);
-                return Ok(ServiceDirective::SkipCurrent);
-            }
-            ServiceDirective::StopAudio => {
-                playbin
-                    .set_state(gst::State::Null)
-                    .context("Failed to stop pipeline on audio stop request")?;
-                stop_time_signal_overlays(context.time_signal_overlays);
-                println!("Stop requested for {}", label);
-                return Ok(ServiceDirective::StopAudio);
-            }
-            ServiceDirective::StopService => {
-                playbin
-                    .set_state(gst::State::Null)
-                    .context("Failed to stop pipeline on shutdown request")?;
-                stop_time_signal_overlays(context.time_signal_overlays);
-                return Ok(ServiceDirective::StopService);
-            }
-            ServiceDirective::ReplaceCurrent => {
-                fade_out_pipeline(
-                    &playbin,
-                    Duration::from_secs(entry.fade_out_secs),
-                    current_playbin_volume(&playbin),
-                );
-                println!("Schedule replacement requested for {}", label);
-                return Ok(ServiceDirective::ReplaceCurrent);
-            }
+        context.poll_runtime();
+        if let Some(outcome) = context.process_controls(Some(&playbin), &label)? {
+            return Ok(outcome);
         }
 
-        if let Some(replacement) = pending_replacement(
-            context.db_path,
-            entry.id,
-            is_remote_media_source(source),
-            entry.fade_out_secs,
-        )? {
-            fade_out_pipeline(
-                &playbin,
-                replacement.fade_out_duration,
-                current_playbin_volume(&playbin),
+        if Instant::now() >= next_lookup_at {
+            next_preempt = load_next_schedule_entry_excluding(context.db_path, entry.id)
+                .ok()
+                .flatten()
+                .filter(|next| next.kind == EntryKind::Stream || next.hard);
+            next_lookup_at = Instant::now() + NEXT_LOOKUP_INTERVAL;
+        }
+        let now_ms = timestamp_millis(local_now());
+        let preempt_remaining_ms = next_preempt.as_ref().and_then(|next| {
+            let remaining = timestamp_millis(next.at) - now_ms;
+            if remaining <= 0 {
+                Some(0)
+            } else if remaining <= entry.fade_out_ms as i64 {
+                Some(remaining)
+            } else {
+                None
+            }
+        });
+        if next_preempt
+            .as_ref()
+            .is_some_and(|next| timestamp_millis(next.at) <= now_ms)
+        {
+            let _ = playbin.set_state(gst::State::Null);
+            println!(
+                "Preempting {} for exact timeline entry at {}",
+                label,
+                format_rfc3339(next_preempt.as_ref().expect("checked next entry").at)
             );
-            println!("{} is replacing {}", replacement.label, label);
-            return Ok(ServiceDirective::ReplaceCurrent);
+            return Ok(PlaybackOutcome::Preempted);
         }
 
-        if let Some(message) = bus.timed_pop(fade_tick) {
+        if let Some(message) = bus.timed_pop(tick) {
             use gst::MessageView;
             match message.view() {
-                MessageView::Eos(..) => break,
+                MessageView::Eos(..) => {
+                    let _ = playbin.set_state(gst::State::Null);
+                    return Ok(PlaybackOutcome::Completed);
+                }
                 MessageView::Error(err) => {
                     let src = err
                         .src()
                         .map(|s| s.path_string().to_string())
                         .unwrap_or_else(|| "unknown".to_string());
-                    playbin
-                        .set_state(gst::State::Null)
-                        .context("Failed to stop GStreamer pipeline after playback error")?;
+                    let _ = playbin.set_state(gst::State::Null);
                     bail!("Playback error from {src}: {}", err.error());
                 }
                 _ => {}
             }
         }
 
-        apply_pending_live_volume_fade_request(
-            &playbin,
-            context.overrides,
-            entry.volume,
-            entry.mute,
-        );
-
-        let (effective_volume, effective_mute) =
-            resolve_effective_audio(entry.volume, entry.mute, *context.overrides);
-        let target_volume = if effective_mute {
-            0.0
-        } else {
-            effective_volume
-        };
-        playbin.set_property("mute", effective_mute);
-
-        if fade_out_start.is_none() && fade_in_secs > 0 && !effective_mute {
-            let ratio = (fade_in_start.elapsed().as_secs_f64() / fade_in_secs as f64).min(1.0);
-            playbin.set_property("volume", target_volume * ratio);
+        let mut gain: f64 = 1.0;
+        if fade_in_ms > 0 {
+            let elapsed_ms = started_at.elapsed().as_millis() as f64;
+            gain = gain.min((elapsed_ms / fade_in_ms as f64).min(1.0));
         }
-
-        if fade_out_secs > 0 && fade_out_start.is_none() {
+        if fade_out_ms > 0 {
             if let (Some(duration), Some(position)) = (
                 playbin.query_duration::<gst::ClockTime>(),
                 playbin.query_position::<gst::ClockTime>(),
@@ -834,65 +1098,236 @@ fn play_source_with_service_control(
                 let duration_ns = duration.nseconds();
                 let position_ns = position.nseconds();
                 if duration_ns > position_ns {
-                    let remaining_secs = (duration_ns - position_ns) as f64 / 1_000_000_000.0;
-                    if remaining_secs <= fade_out_secs as f64 {
-                        fade_out_start = Some(Instant::now());
+                    let remaining_ms = (duration_ns - position_ns) as f64 / 1_000_000.0;
+                    if remaining_ms < fade_out_ms as f64 {
+                        gain = gain.min((remaining_ms / fade_out_ms as f64).max(0.0));
                     }
                 }
             }
         }
-
-        if let Some(live_volume) = update_live_volume_fade(context.overrides) {
-            playbin.set_property("volume", live_volume);
-        } else if let Some(started) = fade_out_start {
-            let ratio = (started.elapsed().as_secs_f64() / fade_out_secs as f64).min(1.0);
-            playbin.set_property("volume", target_volume * (1.0 - ratio));
-        } else if fade_in_secs == 0 || effective_mute {
-            playbin.set_property("volume", target_volume);
+        if let Some(remaining_ms) = preempt_remaining_ms {
+            let preempt_gain = if entry.fade_out_ms == 0 {
+                0.0
+            } else {
+                (remaining_ms.max(0) as f64 / entry.fade_out_ms as f64).min(1.0)
+            };
+            gain = gain.min(preempt_gain);
         }
+        set_playback_volume(&playbin, entry, context.overrides, gain);
     }
-
-    playbin
-        .set_state(gst::State::Null)
-        .context("Failed to stop GStreamer pipeline")?;
-    Ok(ServiceDirective::Continue)
 }
 
-fn apply_pending_live_volume_fade_request(
-    playbin: &gst::Element,
-    overrides: &mut LiveOverrides,
-    base_volume: f64,
-    base_mute: bool,
-) {
-    let Some(request) = overrides.fade_request.take() else {
-        return;
-    };
-
-    let from_volume = current_playbin_volume(playbin);
-    let to_volume = match request.direction {
-        LiveVolumeFadeDirection::In => {
-            overrides.mute = Some(false);
-            overrides
-                .fade_return_volume
-                .or_else(|| overrides.volume.filter(|volume| *volume > 0.0))
-                .unwrap_or(base_volume)
-        }
-        LiveVolumeFadeDirection::Out => {
-            let (effective_volume, effective_mute) =
-                resolve_effective_audio(base_volume, base_mute, *overrides);
-            if !effective_mute && effective_volume > 0.0 {
-                overrides.fade_return_volume = Some(effective_volume);
+fn play_stream_with_service_control(
+    entry: &ScheduleEntry,
+    context: &mut ServicePlaybackContext<'_>,
+) -> Result<PlaybackOutcome> {
+    let mut retry_delay = STREAM_RETRY_MIN;
+    loop {
+        let attempt_started = Instant::now();
+        match play_stream_once(entry, context) {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => {
+                eprintln!(
+                    "Stream #{} {} failed: {error:#}; reconnecting",
+                    entry.id, entry.source
+                );
+                if attempt_started.elapsed() >= STREAM_STABLE_AFTER {
+                    retry_delay = STREAM_RETRY_MIN;
+                }
+                if let Some(outcome) =
+                    wait_before_stream_retry(entry, context, retry_delay)?
+                {
+                    return Ok(outcome);
+                }
+                retry_delay = (retry_delay * 2).min(STREAM_RETRY_MAX);
             }
-            0.0
         }
-    };
+    }
+}
 
-    overrides.active_fade = Some(LiveVolumeFade {
-        started_at: Instant::now(),
-        duration: request.duration,
-        from_volume,
-        to_volume,
-    });
+fn play_stream_once(
+    entry: &ScheduleEntry,
+    context: &mut ServicePlaybackContext<'_>,
+) -> Result<PlaybackOutcome> {
+    validate_playback_source(&entry.source)?;
+    let playbin = build_playbin_from_source(&entry.source)?;
+    set_initial_audio(&playbin, entry, *context.overrides, entry.fade_in_ms);
+    playbin
+        .set_state(gst::State::Playing)
+        .context("Failed to set stream playback state to Playing")?;
+    let started_at = Instant::now();
+    let label = format!("#{}", entry.id);
+    println!(
+        "Playing {} stream {} (fade-in {}ms, fade-out {}ms, volume {:.2}, mute {})",
+        label, entry.source, entry.fade_in_ms, entry.fade_out_ms, entry.volume, entry.mute
+    );
+
+    let bus = playbin.bus().context("Pipeline has no message bus")?;
+    let tick = gst::ClockTime::from_mseconds(FADE_TICK_MS);
+    let mut next_lookup_at = Instant::now();
+    let mut next_entry: Option<ScheduleEntry> = None;
+
+    loop {
+        context.poll_runtime();
+        if let Some(outcome) = context.process_controls(Some(&playbin), &label)? {
+            return Ok(outcome);
+        }
+
+        if Instant::now() >= next_lookup_at {
+            next_entry = load_next_schedule_entry_excluding(context.db_path, entry.id)
+                .ok()
+                .flatten();
+            next_lookup_at = Instant::now() + NEXT_LOOKUP_INTERVAL;
+        }
+        let now_ms = timestamp_millis(local_now());
+        let next_remaining_ms = next_entry.as_ref().map(|next| timestamp_millis(next.at) - now_ms);
+        if next_remaining_ms.is_some_and(|remaining| remaining <= 0) {
+            let _ = playbin.set_state(gst::State::Null);
+            println!("Preempting stream {} for next timeline entry", label);
+            return Ok(PlaybackOutcome::Preempted);
+        }
+
+        if let Some(message) = bus.timed_pop(tick) {
+            use gst::MessageView;
+            match message.view() {
+                MessageView::Eos(..) => {
+                    let _ = playbin.set_state(gst::State::Null);
+                    bail!("stream ended");
+                }
+                MessageView::Error(err) => {
+                    let src = err
+                        .src()
+                        .map(|s| s.path_string().to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let _ = playbin.set_state(gst::State::Null);
+                    bail!("playback error from {src}: {}", err.error());
+                }
+                _ => {}
+            }
+        }
+
+        let mut gain: f64 = 1.0;
+        if entry.fade_in_ms > 0 {
+            let elapsed_ms = started_at.elapsed().as_millis() as f64;
+            gain = gain.min((elapsed_ms / entry.fade_in_ms as f64).min(1.0));
+        }
+        if let Some(remaining_ms) = next_remaining_ms {
+            if remaining_ms <= entry.fade_out_ms as i64 {
+                let preempt_gain = if entry.fade_out_ms == 0 {
+                    0.0
+                } else {
+                    (remaining_ms.max(0) as f64 / entry.fade_out_ms as f64).min(1.0)
+                };
+                gain = gain.min(preempt_gain);
+            }
+        }
+        set_playback_volume(&playbin, entry, context.overrides, gain);
+    }
+}
+
+fn wait_before_stream_retry(
+    entry: &ScheduleEntry,
+    context: &mut ServicePlaybackContext<'_>,
+    delay: Duration,
+) -> Result<Option<PlaybackOutcome>> {
+    let label = format!("#{}", entry.id);
+    let wait_until = Instant::now() + delay;
+    let mut next_lookup_at = Instant::now();
+    loop {
+        context.poll_runtime();
+        if let Some(outcome) = context.process_controls(None, &label)? {
+            return Ok(Some(outcome));
+        }
+        if Instant::now() >= next_lookup_at {
+            let now_ms = timestamp_millis(local_now());
+            if let Some(next) = load_next_schedule_entry_excluding(context.db_path, entry.id)
+                .ok()
+                .flatten()
+                && timestamp_millis(next.at) <= now_ms
+            {
+                return Ok(Some(PlaybackOutcome::Preempted));
+            }
+            next_lookup_at = Instant::now() + NEXT_LOOKUP_INTERVAL;
+        }
+        let now = Instant::now();
+        if now >= wait_until {
+            return Ok(None);
+        }
+        thread::sleep(
+            wait_until
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(SERVICE_TICK_MS)),
+        );
+    }
+}
+
+fn set_initial_audio(
+    playbin: &gst::Element,
+    entry: &ScheduleEntry,
+    overrides: LiveOverrides,
+    fade_in_ms: u64,
+) {
+    let (volume, mute) = resolve_effective_audio(entry.volume, entry.mute, overrides);
+    playbin.set_property("mute", mute);
+    let gain = if fade_in_ms > 0 && !mute { 0.0 } else { 1.0 };
+    let target = if mute {
+        0.0
+    } else {
+        (volume * gain).clamp(0.0, 1.0)
+    };
+    playbin.set_property("volume", target);
+}
+
+fn set_playback_volume(
+    playbin: &gst::Element,
+    entry: &ScheduleEntry,
+    overrides: &mut LiveOverrides,
+    gain: f64,
+) {
+    let gain = gain.clamp(0.0, 1.0);
+    let (base_volume, base_mute) = resolve_effective_audio(entry.volume, entry.mute, *overrides);
+    let current_actual = playbin
+        .property::<f64>("volume")
+        .clamp(0.0, 1.0);
+
+    if let Some(request) = overrides.fade_request.take() {
+        let effective_gain = gain.max(0.0001);
+        let from_volume = (current_actual / effective_gain).clamp(0.0, 1.0);
+        let to_volume = match request.direction {
+            LiveVolumeFadeDirection::In => {
+                overrides.mute = Some(false);
+                overrides
+                    .fade_return_volume
+                    .or_else(|| overrides.volume.filter(|volume| *volume > 0.0))
+                    .unwrap_or(base_volume)
+            }
+            LiveVolumeFadeDirection::Out => {
+                let (effective_volume, effective_mute) =
+                    resolve_effective_audio(entry.volume, entry.mute, *overrides);
+                if !effective_mute && effective_volume > 0.0 {
+                    overrides.fade_return_volume = Some(effective_volume);
+                }
+                0.0
+            }
+        };
+        overrides.active_fade = Some(LiveVolumeFade {
+            started_at: Instant::now(),
+            duration: request.duration,
+            from_volume,
+            to_volume,
+        });
+    }
+
+    let _ = base_mute;
+    let effective_volume = update_live_volume_fade(overrides).unwrap_or(base_volume);
+    let (_, effective_mute) = resolve_effective_audio(entry.volume, entry.mute, *overrides);
+    playbin.set_property("mute", effective_mute);
+    let volume = if effective_mute {
+        0.0
+    } else {
+        (effective_volume * gain).clamp(0.0, 1.0)
+    };
+    playbin.set_property("volume", volume);
 }
 
 fn update_live_volume_fade(overrides: &mut LiveOverrides) -> Option<f64> {
@@ -915,294 +1350,10 @@ fn update_live_volume_fade(overrides: &mut LiveOverrides) -> Option<f64> {
     Some(volume)
 }
 
-fn current_playbin_volume(playbin: &gst::Element) -> f64 {
-    playbin.property::<f64>("volume").clamp(0.0, 1.0)
-}
-
-struct PendingReplacement {
-    label: String,
-    fade_out_duration: Duration,
-}
-
-fn is_normal_music_path(file: &str) -> bool {
-    file.contains("/DANA/MUSIKE/") || file.contains("/MUSIKE_PROGRAMAK/MUSIKETAN/")
-}
-
-fn is_hard_scheduled_entry(entry: &ScheduleEntry) -> bool {
-    if entry.planner_key.is_some() {
-        return false;
-    }
-    let file = &entry.file;
-    if file.starts_with("http://") || file.starts_with("https://") {
-        return true;
-    }
-    !is_normal_music_path(file)
-}
-
-fn pending_replacement(
-    db_path: &Path,
-    current_id: u64,
-    current_is_stream: bool,
-    current_fade_out_secs: u64,
-) -> Result<Option<PendingReplacement>> {
-    let now = local_now();
-    let now_ms = now
-        .unix_timestamp()
-        .checked_mul(1000)
-        .and_then(|ms| ms.checked_add(i64::from(now.millisecond())))
-        .context("Current timestamp out of range")?;
-    sync_cron_schedule(db_path)?;
-    let conn = open_schedule_db(db_path)?;
-    let current_id = i64::try_from(current_id).context("Schedule id is too large for SQLite")?;
-
-    let candidate = if current_is_stream {
-        let row = conn
-            .query_row(
-                "SELECT id, at_unix_ms, fade_in_secs, file
-                 FROM schedule_entries
-                 WHERE id != ?1
-                 ORDER BY at_unix_ms ASC, id ASC
-                 LIMIT 1",
-                params![current_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .context("Failed to query next stream replacement entry")?;
-        row
-    } else {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, at_unix_ms, fade_in_secs, file
-                 FROM schedule_entries
-                 WHERE id != ?1 AND planner_key IS NULL
-                 ORDER BY at_unix_ms ASC, id ASC",
-            )
-            .context("Failed to prepare fixed programme query")?;
-        let rows = stmt
-            .query_map(params![current_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .context("Failed to query fixed programme entries")?;
-        let mut found = None;
-        for row in rows {
-            let candidate = row.context("Failed to read fixed programme entry")?;
-            if is_hard_scheduled_entry(&ScheduleEntry {
-                id: u64::try_from(candidate.0).unwrap_or(0),
-                file: candidate.3.clone(),
-                at: time::OffsetDateTime::UNIX_EPOCH,
-                fade_in_secs: u64::try_from(candidate.2).unwrap_or(0),
-                fade_out_secs: 0,
-                volume: 1.0,
-                mute: false,
-                planner_key: None,
-            }) {
-                found = Some(candidate);
-                break;
-            }
-        }
-        found
-    };
-
-    let Some((entry_id, entry_at_ms, entry_fade_in_secs, _file)) = candidate else {
-        return Ok(None);
-    };
-    let entry_fade_in_secs = u64::try_from(entry_fade_in_secs).unwrap_or(0);
-    let fade_secs = if current_is_stream {
-        if current_fade_out_secs > 0 {
-            current_fade_out_secs
-        } else {
-            DEFAULT_FADE_OUT_SECS
-        }
-    } else if entry_fade_in_secs > 0 {
-        entry_fade_in_secs
-    } else if current_fade_out_secs > 0 {
-        current_fade_out_secs
-    } else {
-        DEFAULT_FADE_OUT_SECS
-    };
-    let fade_ms = i64::try_from(fade_secs)
-        .ok()
-        .and_then(|seconds| seconds.checked_mul(1000))
-        .unwrap_or(i64::MAX);
-    if entry_at_ms > now_ms.saturating_add(fade_ms) {
-        return Ok(None);
-    }
-    let remaining_ms = (entry_at_ms - now_ms).max(0).min(fade_ms) as u64;
-    Ok(Some(PendingReplacement {
-        label: format!("Scheduled item #{}", entry_id),
-        fade_out_duration: Duration::from_millis(remaining_ms),
-    }))
-}
-
-struct TimeSignalOverlay {
-    source: String,
-    playbin: gst::Element,
-}
-
-fn maybe_start_time_signal_overlay(
-    config_path: &Path,
-    current_source: Option<&str>,
-    last_tick: &mut Option<i64>,
-    overlays: &mut Vec<TimeSignalOverlay>,
-) {
-    let now = local_now();
-    let config = match load_time_signal_config(config_path) {
-        Ok(config) => config,
-        Err(error) => {
-            eprintln!("Failed to load Greenwich time signal config: {error:#}");
-            return;
-        }
-    };
-    let Some(tick) = due_time_signal_tick(&config, now, *last_tick) else {
-        return;
-    };
-
-    *last_tick = Some(tick);
-    if !config.streams && current_source.is_some_and(is_remote_media_source) {
-        if let Some(source) = current_source {
-            println!(
-                "Skipping Greenwich time signal for tick {tick} because stream is playing: {source}"
-            );
-        }
-        return;
-    }
-
-    let Some(source) = config.source else {
-        return;
-    };
-
-    let sources = match expand_playback_sources(&source) {
-        Ok(sources) => sources,
-        Err(error) => {
-            eprintln!("Failed to expand Greenwich time signal {source}: {error:#}");
-            return;
-        }
-    };
-
-    for source in sources {
-        match start_time_signal_overlay(&source) {
-            Ok(overlay) => {
-                println!("Playing Greenwich time signal overlay {source} for tick {tick}");
-                overlays.push(overlay);
-            }
-            Err(error) => {
-                eprintln!("Failed to play Greenwich time signal {source}: {error:#}. Continuing.");
-            }
-        }
-    }
-}
-
-fn start_time_signal_overlay(source: &str) -> Result<TimeSignalOverlay> {
-    validate_playback_source(source)?;
-    let playbin = build_playbin_from_source(source)?;
-    playbin.set_property("volume", 1.0f64);
-    playbin.set_property("mute", false);
-    playbin
-        .set_state(gst::State::Playing)
-        .context("Failed to set Greenwich time signal overlay to Playing")?;
-    Ok(TimeSignalOverlay {
-        source: source.to_string(),
-        playbin,
-    })
-}
-
-fn poll_time_signal_overlays(overlays: &mut Vec<TimeSignalOverlay>) {
-    overlays.retain_mut(|overlay| {
-        let Some(bus) = overlay.playbin.bus() else {
-            let _ = overlay.playbin.set_state(gst::State::Null);
-            eprintln!(
-                "Stopping Greenwich time signal overlay {} because it has no message bus",
-                overlay.source
-            );
-            return false;
-        };
-
-        let mut keep = true;
-        while let Some(message) = bus.timed_pop(gst::ClockTime::ZERO) {
-            use gst::MessageView;
-            match message.view() {
-                MessageView::Eos(..) => {
-                    let _ = overlay.playbin.set_state(gst::State::Null);
-                    println!("Completed Greenwich time signal overlay {}", overlay.source);
-                    keep = false;
-                    break;
-                }
-                MessageView::Error(err) => {
-                    let src = err
-                        .src()
-                        .map(|s| s.path_string().to_string())
-                        .unwrap_or_else(|| "unknown".to_string());
-                    let _ = overlay.playbin.set_state(gst::State::Null);
-                    eprintln!(
-                        "Greenwich time signal overlay error from {src} for {}: {}",
-                        overlay.source,
-                        err.error()
-                    );
-                    keep = false;
-                    break;
-                }
-                _ => {}
-            }
-        }
-
-        keep
-    });
-}
-
-fn stop_time_signal_overlays(overlays: &mut Vec<TimeSignalOverlay>) {
-    for overlay in overlays.drain(..) {
-        let _ = overlay.playbin.set_state(gst::State::Null);
-    }
-}
-
-fn scheduled_start_offset(entry: &ScheduleEntry) -> Duration {
-    // Full music tracks always start at 0, even when a preceding track ends a
-    // little late; this prevents trimming the beginning of the next song.
-    if entry.planner_key.is_some() || is_normal_music_path(&entry.file) {
-        return Duration::ZERO;
-    }
-    let elapsed = since_duration(entry.at, local_now());
-    if elapsed <= Duration::from_secs(5) {
-        Duration::ZERO
-    } else {
-        elapsed
-    }
-}
-
-fn fade_out_pipeline(playbin: &gst::Element, duration: Duration, start_volume: f64) {
-    if duration.is_zero() || start_volume <= 0.0 {
-        let _ = playbin.set_state(gst::State::Null);
-        return;
-    }
-
-    let started = Instant::now();
-    loop {
-        let ratio = (started.elapsed().as_secs_f64() / duration.as_secs_f64()).min(1.0);
-        playbin.set_property("volume", start_volume * (1.0 - ratio));
-        if ratio >= 1.0 {
-            break;
-        }
-        let remaining = duration.saturating_sub(started.elapsed());
-        thread::sleep(remaining.min(Duration::from_millis(20)));
-    }
-    let _ = playbin.set_state(gst::State::Null);
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{bind_service_socket, is_hard_scheduled_entry};
+    use super::{bind_service_socket, handle_service_command, should_skip_stale_entry};
+    use crate::types::{LiveOverrides, ServiceState};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
 
@@ -1217,41 +1368,61 @@ mod tests {
         ))
     }
 
-    fn test_schedule_entry(file: &str, planner_key: Option<&str>) -> crate::types::ScheduleEntry {
-        crate::types::ScheduleEntry {
-            id: 1,
-            file: file.to_string(),
-            at: time::OffsetDateTime::UNIX_EPOCH,
-            fade_in_secs: 5,
-            fade_out_secs: 5,
-            volume: 1.0,
-            mute: false,
-            planner_key: planner_key.map(str::to_string),
-        }
+    #[test]
+    fn streams_are_resumed_only_when_they_are_the_latest_past_entry() {
+        let path = std::env::temp_dir().join(format!(
+            "radio-fm-service-stale-test-{}-{}.sqlite",
+            std::process::id(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        let now = time::OffsetDateTime::now_utc();
+        let conn = crate::schedule::open_schedule_db(&path).expect("open schedule db");
+        conn.execute_batch(&format!(
+            "INSERT INTO schedule_entries
+                (file, at_unix_ms, at_rfc3339, fade_in_secs, fade_out_secs, volume, mute, kind, hard)
+             VALUES
+                ('https://example.invalid/live.ogg', {}, '{}', 0, 0, 1.0, 0, 'stream', 1),
+                ('/tmp/song.mp3', {}, '{}', 0, 0, 1.0, 0, 'file', 0);",
+            crate::time_utils::timestamp_millis(now) - 10_000,
+            crate::time_utils::format_rfc3339(now - time::Duration::seconds(10)),
+            crate::time_utils::timestamp_millis(now) - 5_000,
+            crate::time_utils::format_rfc3339(now - time::Duration::seconds(5)),
+        ))
+        .expect("insert entries");
+        drop(conn);
+
+        let entries = crate::schedule::load_schedule(&path).expect("load schedule");
+        let stream = entries.entries[0].clone();
+        let file = entries.entries[1].clone();
+        let now_ms = crate::time_utils::timestamp_millis(now);
+        assert!(should_skip_stale_entry(&stream, now_ms, false, &path).expect("check stream"));
+        assert!(!should_skip_stale_entry(&file, now_ms, false, &path).expect("check file in grace"));
+        assert!(should_skip_stale_entry(&file, now_ms + 10_000, false, &path).expect("check stale file"));
+
+        let conn = crate::schedule::open_schedule_db(&path).expect("reopen schedule db");
+        conn.execute("DELETE FROM schedule_entries WHERE kind = 'file'", [])
+            .expect("remove file entry");
+        drop(conn);
+        assert!(!should_skip_stale_entry(&stream, now_ms, false, &path).expect("resume active stream"));
+        assert!(!should_skip_stale_entry(&file, now_ms, true, &path).expect("allow past chain"));
+
+        std::fs::remove_file(path).expect("remove test db");
     }
 
     #[test]
-    fn only_programmes_and_streams_can_interrupt_music() {
-        let music = test_schedule_entry(
-            "/media/itsuki/KAMARIE/DANA/MUSIKE/SOUL/SOUL_CLASSICS_3 04.mp3",
-            Some("2026-12-19:soul:0001"),
-        );
-        let filler = test_schedule_entry(
-            "/media/itsuki/KAMARIE/DANA/MUSIKE/GABONAK/GABONAK_5 289.mp3",
-            None,
-        );
-        let program = test_schedule_entry(
-            "/media/itsuki/KAMARIE/DANA/PROGRAMAK/3- IÑAKIGAZ BERBETAN/21- IÑAKIGAZ BERBETAN - PEDRO LASPIUR SAN PEDRO.mp3",
-            None,
-        );
-        let stream = test_schedule_entry(
-            "https://server12.mediasector.es/listen/bizkaia_irratia/bizkaiairratia.mp3",
-            None,
-        );
-        assert!(!is_hard_scheduled_entry(&music));
-        assert!(!is_hard_scheduled_entry(&filler));
-        assert!(is_hard_scheduled_entry(&program));
-        assert!(is_hard_scheduled_entry(&stream));
+    fn socket_status_and_validation_commands_respond() {
+        let mut overrides = LiveOverrides::default();
+        let mut state = ServiceState::new();
+        let (response, _) = handle_service_command("status", &mut overrides, &mut state, 3)
+            .expect("status command");
+        assert!(response.contains("queued_items=3"));
+        let (response, _) = handle_service_command("set-volume 2", &mut overrides, &mut state, 0)
+            .expect("invalid volume");
+        assert!(response.contains("error:"));
+        let (response, directive) = handle_service_command("skip", &mut overrides, &mut state, 0)
+            .expect("skip command");
+        assert!(response.contains("skip"));
+        assert_eq!(directive, crate::types::ServiceDirective::SkipCurrent);
     }
 
     #[test]

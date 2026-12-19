@@ -4,15 +4,21 @@ Repository context for coding agents working in `radio-rust`.
 
 ## Project overview
 
-`radio-fm` is a single-binary Rust audio scheduler and radio automation service.
-It plays local audio, XSPF playlists, and remote streams through GStreamer,
-supports one-shot schedules, cron-style recurring programming, a continuous
-music planner, hourly Greenwich time signals, Icecast publishing, and local
-service controls over a Unix socket. It also exposes a least-privilege MCP
-Streamable HTTP server for local AI agents.
+`radio-fm` is a minimal timeline audio player and radio service. The core
+understands only two entry kinds:
+
+- `file`: a local audio file or XSPF playlist.
+- `stream`: an HTTP/HTTPS audio stream.
+
+Every entry has an exact `at` timestamp plus optional transition parameters
+(`fade_in_ms`, `fade_out_ms`, `hard`, `overlay`, `volume`, `mute`, `key`). The core does
+not know about station folders, programme grids, ratios, programmes, promos,
+seasonal overrides, named streams, cron, or time signals. All station-specific
+programming belongs to an external skill that writes the timeline through the
+CLI or MCP.
 
 - Language: Rust 2024 edition, MSRV 1.89
-- Crate/package: `radio-fm` (binary), current version `0.0.13`
+- Crate/package: `radio-fm` (binary)
 - License: GPL-3.0-only
 - Repo: `https://github.com/itsuki-irratia/radio-rust`
 - Main branch: `master`
@@ -34,9 +40,7 @@ cargo clippy --all-targets
 ```
 
 There is no custom test harness; unit tests live inline in `src/*.rs` under
-`#[cfg(test)]` and mostly use temporary SQLite databases/directories. The CI
-workflow in `.github/workflows/security-audit.yml` runs `cargo audit` on pushes
-to `master`, pull requests, and weekly.
+`#[cfg(test)]` and use temporary SQLite databases/directories.
 
 ## Architecture and file map
 
@@ -44,23 +48,17 @@ Single crate with modules declared in `src/main.rs`:
 
 | Path | Role |
 | --- | --- |
-| `src/main.rs` | CLI dispatch from clap commands to module entry points; normalizes playback options. |
+| `src/main.rs` | CLI dispatch from clap commands to module entry points; normalizes fade/playback options. |
 | `src/cli.rs` | All clap command/subcommand definitions and arguments. |
-| `src/types.rs` | Shared config/domain types, defaults, serde migration logic, MCP token scopes, service state. |
+| `src/types.rs` | Shared config/domain types, entry kinds, timeline/schedule rows, service state, MCP token scopes. |
 | `src/config.rs` | Config paths, bounded reads, atomic `0600` config writes, exclusive locking, validation. |
-| `src/schedule.rs` | One-shot schedule queue in SQLite, legacy JSON import, tests/scan, `schedule run` loop. |
-| `src/cron.rs` | Five-field crontab parsing/matching, cron rules, occurrence materialization into the schedule queue. |
-| `src/programs.rs` | Separate public programs calendar: recurring programs, exceptions, one-off specials, monthly JSON export. |
-| `src/planner.rs` | Continuous 24-hour music planner: library scan/index/duration parsing, configured plan execution, balanced folder selection, schedule publishing, escaleta/M3U8/XSPF output. |
-| `src/planner_plan.rs` | Planner plan schema/defaults (folder groups, slots, segments, selection rules, source conditions), IANA timezone parsing, and plan validation. |
-| `src/playback.rs` | GStreamer `playbin` creation, source validation/canonicalization, XSPF expansion, seeking for late starts. |
-| `src/service.rs` | Foreground scheduler/service loop, Unix-socket command server/control client, fades, skip, live overrides. |
-| `src/time_signal.rs` | Hourly time-signal configuration and playback scheduling. |
-| `src/icecast.rs` | Icecast config/status/TCP test, PulseAudio/PipeWire monitor discovery, GStreamer shout2send pipeline lifecycle. |
-| `src/mcp.rs` | Local Streamable HTTP MCP server, bearer-token auth/scopes, tool dispatch to CLI subprocesses, request/time/output limits. |
-| `src/streams.rs` | Named stream add/list helpers stored in app config. |
+| `src/schedule.rs` | Timeline SQLite schema/migration, add/list/remove/clear/import/replace, source validation, media scanning, service queries. |
+| `src/playback.rs` | GStreamer `playbin` creation, source validation/canonicalization, XSPF expansion, live-audio override helper. |
+| `src/service.rs` | Core playback loop, smooth millisecond fades, exact preemption, stream reconnect backoff, Unix-socket command server/control client, live overrides. |
+| `src/icecast.rs` | Optional Icecast config/status/TCP test, monitor discovery, GStreamer shout2send pipeline lifecycle. |
+| `src/mcp.rs` | Local Streamable HTTP MCP server, bearer-token auth/scopes, generic CLI tool dispatch, request/time/output limits. |
 | `src/time_utils.rs` | Shared date/time parsing and formatting helpers. |
-| `dist/` | Release tarballs/checksums for Linux x86_64, arm64, armhf, riscv64, plus `dist/README.txt`. |
+| `dist/` | Historical release tarballs/checksums. |
 | `Cargo.toml` / `Cargo.lock` | Dependency manifest and locked graph. |
 
 ## Persistent data and defaults
@@ -69,35 +67,94 @@ Default config directory: `$HOME/.config/radio-rust`.
 
 | File | Purpose |
 | --- | --- |
-| `radio-rust.json` | App config: fade/playback defaults, named streams, time signal, Icecast, MCP port/token hashes, planner settings including timezone and optional custom plan. Contains secrets; written atomically with `0600`. |
-| `schedule.sqlite` | One-shot queue and cron tables (`schedule_entries`, `cron_entries`, `cron_runs`). Legacy JSON schedules are imported once. |
-| `programs.sqlite` | Independent public programs catalog (`programs`, `program_exceptions`, `special_programs`); not read by playback. |
-| `planner.sqlite` | Planner media index (`tracks` with `main`/`musiketan` sources) and recent selection history. |
+| `radio-rust.json` | Core config: fade default duration (seconds, used for new CLI entries), playback defaults, Icecast, MCP port/token hashes. Unknown legacy sections are preserved verbatim in `extra` but never interpreted by the core. Contains secrets; written atomically with `0600`. |
+| `schedule.sqlite` | Minimal timeline queue (`schedule_entries`). Uses WAL where supported, busy timeout, and transactional writes. |
 | `radio-fm.sock` | Service control socket; defaults to `$XDG_RUNTIME_DIR/radio-fm.sock`, falling back to the config directory. Mode `0600`. |
 
-Most commands accept overrides: `--config`, `--db` (schedule DB), programs
-commands use `--db` for `programs.sqlite`, and `--socket`. Planner-generated
-schedule rows carry a unique `planner_key`; automatic horizon sync runs inside
-the service. Planner output defaults to a `LISTEK` directory configured by the
-operator, writing daily `escaleta.md` and M3U8/XSPF playlists.
+Time zone is the host's local timezone. Timestamps are stored as absolute Unix
+milliseconds plus RFC3339 text, so local DST changes do not shift scheduled
+instant times. Timeline JSON and CLI accept RFC3339 or local datetime forms.
 
-Schedule entries in SQLite are the single queue consumed by both one-shot
-commands and the service. Cron rules and planner output are materialized into
-that queue so fade/playback behavior stays consistent. Cron materialization and
-queue insertion must remain transactional.
+## Schedule schema and migration
 
-## Behavior notes worth preserving
+`schedule_entries` keeps legacy columns for backward compatibility but the core
+reads/writes:
 
-- Planner uses explicit `planner.timezone` (IANA name, default `Europe/Madrid`) for day boundaries, slot timestamps, DST handling, and escaleta headers; other features use machine-local times (program exports include local UTC offsets).
-- XSPF entries with relative local paths resolve relative to the playlist file.
-- Supported extensions are defined in `src/types.rs` (`mp3`, `aac`, `flac`,
-  `ogg`, `opus`, `wav`, `m4a`, `xspf`). Scanning does not follow symlinks.
-- Planner folder grouping, slots, source conditions, segments, ratios, priority cycles, and date overrides are driven by `planner.plan`; when absent, built-in defaults reproduce the station profile, including the 2026-12-24..2027-01-06 GABONAK override. Validate plans on config load/save and keep listener defaults backward compatible.
-- Planner folder rotation is intentionally balanced: consecutive tracks avoid the same folder and every non-empty folder is represented regularly. A multi-segment slot calculates each boundary from the block's actual start/end, so a long track crossing a boundary can overlap the next segment's start and is replaced with a normal fade.
-- Planner language classification is derived from the configured `language_group` at library load, not from the persisted `tracks.euskera` column.
-- `service run` is a foreground loop; control commands talk to it via the Unix
-  socket. MCP deliberately refuses long-running commands (`service run`,
-  `schedule run`, `icecast start`, `icecast stream`, `mcp run`).
+- `file` (exposed in JSON as `source`)
+- `at_unix_ms` / `at_rfc3339`
+- `kind` (`file` or `stream`)
+- `hard` (exact start that may interrupt current audio)
+- `fade_in_ms` / `fade_out_ms`
+- `overlay` (local file played on top of current audio without replacing it)
+- `volume`, `mute`, `entry_key`
+
+Legacy DB migration runs idempotently on open:
+
+- HTTP/HTTPS rows become `stream`.
+- Legacy planner rows (`planner_key` present) stay normal continuous files.
+- Explicit legacy rows without `planner_key` and streams become `hard`.
+- Second-based fades become milliseconds.
+- The `overlay` column defaults to `0` for existing entries.
+
+Keep new SQLite columns idempotent (`ALTER TABLE ... ADD COLUMN` guarded by
+`PRAGMA table_info`) and cover migrations with unit tests. Do not add station
+folder names, programme names, ratios, or schedule defaults to the core.
+
+## Playback behaviour worth preserving
+
+- **Normal files never cut each other.** A `file` with `hard: false` plays to
+  natural EOS; `fade_out_ms` fades only the final milliseconds without trimming
+  duration, and the next file starts with its `fade_in_ms`.
+- **Exact entries** (`kind: stream` or `hard: true` file) start at their `at`.
+  Current audio fades out over its own `fade_out_ms` ending at that timestamp,
+  then the exact entry starts with its `fade_in_ms`.
+- **Overlay entries** (`overlay: true`, local non-XSPF file only) are excluded
+  from the main timeline and claimed separately when due. The service starts a
+  second GStreamer playbin mixed by the system audio server on top of current
+  music/stream; the main pipeline is untouched. Overlays finish at natural EOS,
+  errors are logged and ignored, stale overlays older than 5 s are skipped on
+  catch-up, and manual stop/skip/shutdown stops active overlays. Never add
+  station-specific pips logic to the core; the skill generates overlay entries.
+- **Streams** play until the next timeline entry's `at`, then fade and hand over.
+  If a stream errors/EOS, the service reconnects with bounded backoff
+  (0.5 s → 10 s), continuing to process controls and honouring the next
+  timeline event.
+- **Errors never kill the service.** Missing/corrupt files and failed pipeline
+  starts are logged, the entry is removed, and the next timeline entry is
+  processed. Socket client errors/accept transient errors are logged and
+  ignored.
+- **Restart/cold start:** stale past files older than the grace period are
+  skipped; a past stream is resumed only when it is the latest timeline entry at
+  or before now. Late files always start at offset 0, never seek into the track.
+- **Hot reload:** the playback loop checks SQLite for the next entry at a short
+  interval; timeline edits take effect without restarting the service.
+- **Manual controls take priority:** `service stop/play/mute/set-volume/skip`
+  and live fades act immediately and timeline logic must not override them.
+- **No automatic station subsystems in the service:** no planner sync, cron
+  materialization, station time-signal rules, programme catalogue, named-stream
+  lookup, or path-based heuristics. Entry kind/`hard`/`overlay` are explicit
+  metadata; generic overlay entries are handled without station semantics.
+- Fade precision uses `FADE_TICK_MS = 20` and per-entry millisecond values.
+
+## CLI/MCP surface
+
+Core commands: `scan`, `schedule` (`add`, `list`, `remove`, `clear`, `import`,
+`replace`), `service`, `icecast`, `mcp`. Old commands for planner/cron/
+programmes/streams/time-signal were removed in the 0.1 core redesign. Timeline
+mutations are transactional; `replace` accepts `--dry-run` and validates all
+entries before deleting anything.
+
+MCP exposes only the generic `radio_fm_command` tool wrapping the CLI:
+
+- `read`: `schedule list`, `service status`, `icecast status`, `mcp status`.
+- `control`: schedule timeline mutations, service controls, Icecast operations.
+- `admin`: all non-long-running commands, including MCP token management.
+- Long-running commands (`service run`, `icecast start`, `icecast stream`,
+  `mcp run`) are refused through MCP; start them on the host.
+- `schedule add` receives the server config path automatically; tool calls may
+  never pass `--config`.
+
+Keep `CLI.md` and `MCP.md` in sync when changing commands, scopes or schemas.
 
 ## Security invariants
 
@@ -111,8 +168,9 @@ Preserve the hardening documented in `SECURITY_AUDIT.md` when editing:
   supplied by tool calls. Legacy records without a scope intentionally map to
   `admin`.
 - Validate and bound untrusted input: MCP HTTP request lines/headers/bodies,
-  CLI args via MCP, child output capture, XSPF file size/track count, directory
-  scans, config/import files, and socket commands.
+  CLI args via MCP, child output capture, timeline JSON file size/entry count,
+  XSPF file size/track count, directory scans, config/import files, and socket
+  commands.
 - Keep playback sources validated before passing them to GStreamer. Icecast
   accepts HTTP only (no silent HTTPS downgrade carelessness); validate endpoints
   and mount/device values.
@@ -121,14 +179,12 @@ Preserve the hardening documented in `SECURITY_AUDIT.md` when editing:
 ## Working conventions
 
 - Source code, identifiers, comments, CLI output, and docs are in English;
-  Basque/Spanish terms appear only as domain content (e.g. `LISTEK`,
-  `escaleta`, `MUSIKETAN`, program names).
-- Keep CLI behavior documented in `CLI.md` and MCP behavior/scopes in `MCP.md`
-  in sync with code changes.
-- When adding a persisted field, use serde defaults and preserve backwards
-  compatibility; add SQLite columns idempotently (see existing
-  `ALTER TABLE ... ADD COLUMN` migrations in `schedule.rs` and `planner.rs`) and
-  cover migrations with unit tests.
+  station-specific terms appear only in external skill/plugin config, never as
+  core defaults or folder names.
 - Check `git status` before editing. Avoid committing generated `target/`,
   runtime databases/config, credentials, or release artifacts unless a release
   task explicitly requires them.
+- When adding a persisted field, use serde defaults and preserve backwards
+  compatibility; preserve unknown config sections in `AppConfig.extra`.
+- Keep `cargo test` green and add tests for timeline validation/transactions,
+  migrations, service control/socket safety, and MCP scope/config injection.
