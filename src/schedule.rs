@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use gstreamer as gst;
 use rusqlite::types::Type;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -207,6 +207,31 @@ pub fn load_schedule(db_path: &Path) -> Result<ScheduleDb> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("Failed to read schedule entries")?;
     Ok(ScheduleDb { entries })
+}
+
+pub fn load_next_schedule_entry(db_path: &Path) -> Result<Option<ScheduleEntry>> {
+    let conn = open_schedule_db(db_path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, file, at_rfc3339, fade_in_secs, fade_out_secs, volume, mute, planner_key
+             FROM schedule_entries
+             ORDER BY at_unix_ms ASC, id ASC
+             LIMIT 1",
+        )
+        .context("Failed to prepare next schedule query")?;
+    let entry = stmt
+        .query_row([], schedule_entry_from_row)
+        .optional()
+        .context("Failed to query next schedule entry")?;
+    Ok(entry)
+}
+
+pub fn count_schedule_entries(db_path: &Path) -> Result<usize> {
+    let conn = open_schedule_db(db_path)?;
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM schedule_entries", [], |row| row.get(0))
+        .context("Failed to count schedule entries")?;
+    Ok(usize::try_from(count).unwrap_or(0))
 }
 
 pub fn remove_schedule_entry(db_path: &Path, id: u64) -> Result<()> {

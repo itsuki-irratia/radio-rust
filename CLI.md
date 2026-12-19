@@ -265,11 +265,14 @@ Plan fields:
   complete. A track may cross a nominal slot/segment boundary; the next
   selection starts when the current track ends, and the schedule carries the
   actual track end across slots and days. In this mode planner entries use
-  `fade_in_secs=0`/`fade_out_secs=0`; the configured fade is applied only on
-  forced schedule boundaries (external stream gaps such as Bizkaia at 13:00,
-  first music after the stream at 15:07, and manually inserted fixed-time
-  programmes). Set `false` only to restore the old fixed-boundary cutting
-  behaviour.
+  `fade_in_secs=0`/`fade_out_secs=0`; the service lets every normal music
+  track play to natural EOS (no scheduled-time cut), even across block and
+  midnight boundaries. Only a fixed scheduled programme file (outside the
+  music library) or an external stream entry may interrupt the current song,
+  using an elegant fade-out (`fade_in_secs` of the incoming fixed entry, 5 s
+  by default). Manually inserted music fillers are treated as normal music
+  and are never cut. Set `false` only to restore the old fixed-boundary
+  cutting behaviour.
 - A plan file produced by `planner plan show` also includes `timezone`; that
   value is imported unless `--timezone` overrides it.
 

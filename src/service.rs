@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use rusqlite::{OptionalExtension, params};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::fs;
@@ -19,7 +20,8 @@ use crate::playback::{
     validate_playback_source,
 };
 use crate::schedule::{
-    load_schedule, remove_schedule_entry, sort_schedule_entries, validate_volume,
+    count_schedule_entries, load_next_schedule_entry, open_schedule_db, remove_schedule_entry,
+    validate_volume,
 };
 use crate::time_signal::{due_time_signal_tick, load_time_signal_config};
 use crate::time_utils::{local_now, since_duration};
@@ -88,14 +90,14 @@ pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Re
             last_planner_sync = Some(Instant::now());
         }
         sync_cron_schedule(db_path)?;
-        let mut db = load_schedule(db_path)?;
-        sort_schedule_entries(&mut db.entries);
+        let queued_items = count_schedule_entries(db_path)?;
+        let next_entry = load_next_schedule_entry(db_path)?;
 
         let directive = process_pending_service_commands(
             &listener,
             &mut overrides,
             &mut state,
-            db.entries.len(),
+            queued_items,
         )?;
         match directive {
             ServiceDirective::Continue
@@ -113,7 +115,7 @@ pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Re
         }
 
         let now = local_now();
-        let next_due = db.entries.first().cloned().filter(|entry| entry.at <= now);
+        let next_due = next_entry.filter(|entry| entry.at <= now);
         if state.audio_enabled {
             maybe_start_time_signal_overlay(
                 config_path,
@@ -140,7 +142,7 @@ pub fn run_service(db_path: &Path, config_path: &Path, socket_path: &Path) -> Re
             state: &mut state,
             db_path,
             config_path,
-            queued_items: db.entries.len(),
+            queued_items,
             last_time_signal_tick: &mut last_time_signal_tick,
             time_signal_overlays: &mut time_signal_overlays,
             icecast_stream: &mut icecast_stream,
@@ -770,9 +772,12 @@ fn play_source_with_service_control(
             }
         }
 
-        if let Some(replacement) =
-            pending_replacement(context.db_path, entry.id, entry.fade_out_secs)?
-        {
+        if let Some(replacement) = pending_replacement(
+            context.db_path,
+            entry.id,
+            is_remote_media_source(source),
+            entry.fade_out_secs,
+        )? {
             fade_out_pipeline(
                 &playbin,
                 replacement.fade_out_duration,
@@ -919,27 +924,126 @@ struct PendingReplacement {
     fade_out_duration: Duration,
 }
 
+fn is_normal_music_path(file: &str) -> bool {
+    file.contains("/DANA/MUSIKE/") || file.contains("/MUSIKE_PROGRAMAK/MUSIKETAN/")
+}
+
+fn is_hard_scheduled_entry(entry: &ScheduleEntry) -> bool {
+    if entry.planner_key.is_some() {
+        return false;
+    }
+    let file = &entry.file;
+    if file.starts_with("http://") || file.starts_with("https://") {
+        return true;
+    }
+    !is_normal_music_path(file)
+}
+
 fn pending_replacement(
     db_path: &Path,
     current_id: u64,
+    current_is_stream: bool,
     current_fade_out_secs: u64,
 ) -> Result<Option<PendingReplacement>> {
     let now = local_now();
+    let now_ms = now
+        .unix_timestamp()
+        .checked_mul(1000)
+        .and_then(|ms| ms.checked_add(i64::from(now.millisecond())))
+        .context("Current timestamp out of range")?;
     sync_cron_schedule(db_path)?;
-    let db = load_schedule(db_path)?;
-    let fade_window = SignedDuration::seconds(current_fade_out_secs as i64);
-    let max_fade = Duration::from_secs(current_fade_out_secs);
-    Ok(db
-        .entries
-        .iter()
-        .find(|entry| entry.id != current_id && entry.at <= now + fade_window)
-        .map(|entry| {
-            let remaining = since_duration(now, entry.at).min(max_fade);
-            PendingReplacement {
-                label: format!("Scheduled item #{}", entry.id),
-                fade_out_duration: remaining,
+    let conn = open_schedule_db(db_path)?;
+    let current_id = i64::try_from(current_id).context("Schedule id is too large for SQLite")?;
+
+    let candidate = if current_is_stream {
+        let row = conn
+            .query_row(
+                "SELECT id, at_unix_ms, fade_in_secs, file
+                 FROM schedule_entries
+                 WHERE id != ?1
+                 ORDER BY at_unix_ms ASC, id ASC
+                 LIMIT 1",
+                params![current_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .context("Failed to query next stream replacement entry")?;
+        row
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, at_unix_ms, fade_in_secs, file
+                 FROM schedule_entries
+                 WHERE id != ?1 AND planner_key IS NULL
+                 ORDER BY at_unix_ms ASC, id ASC",
+            )
+            .context("Failed to prepare fixed programme query")?;
+        let rows = stmt
+            .query_map(params![current_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .context("Failed to query fixed programme entries")?;
+        let mut found = None;
+        for row in rows {
+            let candidate = row.context("Failed to read fixed programme entry")?;
+            if is_hard_scheduled_entry(&ScheduleEntry {
+                id: u64::try_from(candidate.0).unwrap_or(0),
+                file: candidate.3.clone(),
+                at: time::OffsetDateTime::UNIX_EPOCH,
+                fade_in_secs: u64::try_from(candidate.2).unwrap_or(0),
+                fade_out_secs: 0,
+                volume: 1.0,
+                mute: false,
+                planner_key: None,
+            }) {
+                found = Some(candidate);
+                break;
             }
-        }))
+        }
+        found
+    };
+
+    let Some((entry_id, entry_at_ms, entry_fade_in_secs, _file)) = candidate else {
+        return Ok(None);
+    };
+    let entry_fade_in_secs = u64::try_from(entry_fade_in_secs).unwrap_or(0);
+    let fade_secs = if current_is_stream {
+        if current_fade_out_secs > 0 {
+            current_fade_out_secs
+        } else {
+            DEFAULT_FADE_OUT_SECS
+        }
+    } else if entry_fade_in_secs > 0 {
+        entry_fade_in_secs
+    } else if current_fade_out_secs > 0 {
+        current_fade_out_secs
+    } else {
+        DEFAULT_FADE_OUT_SECS
+    };
+    let fade_ms = i64::try_from(fade_secs)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .unwrap_or(i64::MAX);
+    if entry_at_ms > now_ms.saturating_add(fade_ms) {
+        return Ok(None);
+    }
+    let remaining_ms = (entry_at_ms - now_ms).max(0).min(fade_ms) as u64;
+    Ok(Some(PendingReplacement {
+        label: format!("Scheduled item #{}", entry_id),
+        fade_out_duration: Duration::from_millis(remaining_ms),
+    }))
 }
 
 struct TimeSignalOverlay {
@@ -1064,7 +1168,17 @@ fn stop_time_signal_overlays(overlays: &mut Vec<TimeSignalOverlay>) {
 }
 
 fn scheduled_start_offset(entry: &ScheduleEntry) -> Duration {
-    since_duration(entry.at, local_now())
+    // Full music tracks always start at 0, even when a preceding track ends a
+    // little late; this prevents trimming the beginning of the next song.
+    if entry.planner_key.is_some() || is_normal_music_path(&entry.file) {
+        return Duration::ZERO;
+    }
+    let elapsed = since_duration(entry.at, local_now());
+    if elapsed <= Duration::from_secs(5) {
+        Duration::ZERO
+    } else {
+        elapsed
+    }
 }
 
 fn fade_out_pipeline(playbin: &gst::Element, duration: Duration, start_volume: f64) {
@@ -1088,7 +1202,7 @@ fn fade_out_pipeline(playbin: &gst::Element, duration: Duration, start_volume: f
 
 #[cfg(test)]
 mod tests {
-    use super::bind_service_socket;
+    use super::{bind_service_socket, is_hard_scheduled_entry};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
 
@@ -1101,6 +1215,43 @@ mod tests {
                 .expect("system clock is after UNIX epoch")
                 .as_nanos()
         ))
+    }
+
+    fn test_schedule_entry(file: &str, planner_key: Option<&str>) -> crate::types::ScheduleEntry {
+        crate::types::ScheduleEntry {
+            id: 1,
+            file: file.to_string(),
+            at: time::OffsetDateTime::UNIX_EPOCH,
+            fade_in_secs: 5,
+            fade_out_secs: 5,
+            volume: 1.0,
+            mute: false,
+            planner_key: planner_key.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn only_programmes_and_streams_can_interrupt_music() {
+        let music = test_schedule_entry(
+            "/media/itsuki/KAMARIE/DANA/MUSIKE/SOUL/SOUL_CLASSICS_3 04.mp3",
+            Some("2026-12-19:soul:0001"),
+        );
+        let filler = test_schedule_entry(
+            "/media/itsuki/KAMARIE/DANA/MUSIKE/GABONAK/GABONAK_5 289.mp3",
+            None,
+        );
+        let program = test_schedule_entry(
+            "/media/itsuki/KAMARIE/DANA/PROGRAMAK/3- IÑAKIGAZ BERBETAN/21- IÑAKIGAZ BERBETAN - PEDRO LASPIUR SAN PEDRO.mp3",
+            None,
+        );
+        let stream = test_schedule_entry(
+            "https://server12.mediasector.es/listen/bizkaia_irratia/bizkaiairratia.mp3",
+            None,
+        );
+        assert!(!is_hard_scheduled_entry(&music));
+        assert!(!is_hard_scheduled_entry(&filler));
+        assert!(is_hard_scheduled_entry(&program));
+        assert!(is_hard_scheduled_entry(&stream));
     }
 
     #[test]

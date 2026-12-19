@@ -1137,10 +1137,7 @@ fn publish_schedule_entries(
                 .with_timezone(&timezone);
             let planner_key = format!("{date_text}:{}:{:04}", block.slot_id, index);
             let (fade_in, fade_out) = if keep_full_tracks {
-                (
-                    if track.fade_in { fade_secs } else { 0 },
-                    if track.fade_out { fade_secs } else { 0 },
-                )
+                (0, 0)
             } else {
                 (fade_secs, fade_secs)
             };
